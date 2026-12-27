@@ -7,6 +7,22 @@ use pretty_assertions::assert_eq;
 
 #[cfg(target_os = "macos")]
 #[tokio::test]
+async fn returning_to_another_thread_discards_stale_focus_replay() {
+    let (mut chat, _, _, _) = make_chatwidget_manual_with_sender().await;
+    activate_voice(&mut chat);
+    chat.pending_focus_reply = Some((
+        ThreadId::new(),
+        "old-turn".into(),
+        "old-item".into(),
+        "Reply from a different thread".into(),
+    ));
+    chat.deliver_focus_reply();
+    assert!(chat.pending_focus_reply.is_none());
+    assert!(chat.realtime_conversation.verbatim_speech_sender.is_none());
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
 async fn dictation_focus_modes_release_or_keep_the_owning_session() {
     use super::super::focus::Mode;
     use crate::tui::TuiEvent;

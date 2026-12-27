@@ -466,6 +466,8 @@ fn opening_config_migrates_focus_without_losing_other_settings() {
     assert_eq!(settings["speech_rate"], 1.4);
     assert_eq!(settings["dictation"]["enabled"], true);
     assert_eq!(settings["focus_mode"], "follow_focus");
+    assert_eq!(settings["replay_on_focus"], false);
+    assert!(settings["_help"]["replay_on_focus"].is_string());
     assert!(settings["_help"]["focus_mode"]["lock"].is_string());
     std::fs::remove_file(home.path().join("voice-focus.json")).unwrap();
     assert!(focus::read(Some(&config), home.path()) == focus::Mode::FollowFocus);
