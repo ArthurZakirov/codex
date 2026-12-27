@@ -377,8 +377,7 @@ fn prepare_voice_config(
     settings
         .entry("replay_shortcut")
         .or_insert(serde_json::json!("f10"));
-    settings.entry("_help").or_insert_with(|| serde_json::json!({
-        "replay_on_focus": "With follow_focus, read the newest final reply completed while away once on return.",
+    let help = settings.entry("_help").or_insert_with(|| serde_json::json!({
         "focus_mode": {
             "follow_focus": "Keep listening in other apps. Transfer the microphone when another Codex tab gains focus. Requires terminal focus reporting.",
             "lock": "Keep listening in the owning chat until you stop it. Other Codex tabs cannot start voice.",
@@ -388,6 +387,11 @@ fn prepare_voice_config(
         "replay_shortcut": "Single shortcut, for example f10, ctrl-shift-r or super-r (Command+R if passed through by the terminal). Use null to disable. Restart after changing it.",
         "commands": "Type /voice and press Enter for the Voice menu. Press ? for keyboard shortcuts."
     }));
+    if let Some(help) = help.as_object_mut() {
+        help.entry("replay_on_focus").or_insert_with(|| {
+            serde_json::json!("With follow_focus, read the newest final reply completed while away once on return.")
+        });
+    }
     settings
         .entry("speech_rate")
         .or_insert(serde_json::json!(1.8));
@@ -471,6 +475,19 @@ fn opening_config_migrates_focus_without_losing_other_settings() {
     assert!(settings["_help"]["focus_mode"]["lock"].is_string());
     std::fs::remove_file(home.path().join("voice-focus.json")).unwrap();
     assert!(focus::read(Some(&config), home.path()) == focus::Mode::FollowFocus);
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn existing_voice_help_gains_replay_guidance_without_overwriting_custom_help() {
+    let home = tempfile::tempdir().unwrap();
+    let config = home.path().join("config.json");
+    std::fs::write(&config, r#"{"_help":{"commands":"custom"}}"#).unwrap();
+    prepare_voice_config(&config, home.path()).unwrap();
+    let settings: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&config).unwrap()).unwrap();
+    assert_eq!(settings["_help"]["commands"], "custom");
+    assert!(settings["_help"]["replay_on_focus"].is_string());
 }
 
 fn dictation_settings() -> DictationSettings {

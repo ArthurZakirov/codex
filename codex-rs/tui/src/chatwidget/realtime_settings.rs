@@ -115,9 +115,10 @@ impl ChatWidget {
     }
 
     pub(crate) fn open_realtime_settings(&mut self) {
+        const SOUND_DEVICES: &str = "Set sound devices";
         let mut items = vec![
             SelectionItem {
-                name: "Set sound devices".to_string(),
+                name: SOUND_DEVICES.to_string(),
                 actions: vec![Box::new(|tx| tx.send(AppEvent::OpenRealtimeSoundDevices))],
                 dismiss_on_select: true,
                 ..Default::default()
@@ -131,7 +132,7 @@ impl ChatWidget {
         ];
         #[cfg(target_os = "macos")]
         if self.realtime_verbatim_speech_enabled() {
-            items.remove(0);
+            items.retain(|item| item.name != SOUND_DEVICES);
         }
         self.bottom_pane.show_selection_view(SelectionViewParams {
             title: Some("Voice settings".to_string()),
