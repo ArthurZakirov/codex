@@ -7,6 +7,22 @@ use pretty_assertions::assert_eq;
 
 #[cfg(target_os = "macos")]
 #[tokio::test]
+async fn returning_to_another_thread_discards_stale_focus_replay() {
+    let (mut chat, _, _, _) = make_chatwidget_manual_with_sender().await;
+    activate_voice(&mut chat);
+    chat.pending_focus_reply = Some((
+        ThreadId::new(),
+        "old-turn".into(),
+        "old-item".into(),
+        "Reply from a different thread".into(),
+    ));
+    chat.deliver_focus_reply();
+    assert!(chat.pending_focus_reply.is_none());
+    assert!(chat.realtime_conversation.verbatim_speech_sender.is_none());
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
 async fn dictation_focus_modes_release_or_keep_the_owning_session() {
     use super::super::focus::Mode;
     use crate::tui::TuiEvent;
@@ -604,6 +620,31 @@ fn watch_session_lock(
         Ok(Box::pin(async { Ok(activated.await?) }) as crate::session_lock::Activation)
     });
     (observer, activate)
+}
+
+#[tokio::test]
+async fn unavailable_lock_monitor_never_starts_the_microphone() {
+    let (mut chat, _, mut events, _ops) = make_chatwidget_manual_with_sender().await;
+    let thread_id = activate_voice(&mut chat);
+    chat.park_voice();
+    let observer = SessionLock::observe(thread_id, chat.app_event_tx.clone(), async {
+        anyhow::bail!("current login session is not the active console session")
+    });
+    let (opened, microphone) = tokio::sync::oneshot::channel();
+    let abort = observer.start_media(move |_| {
+        let _ = opened.send(());
+    });
+    assert!(microphone.await.is_err());
+    assert!(abort.is_aborted());
+    chat.realtime_conversation.session_lock = Some(observer);
+    chat.stop_if_session_locked();
+    let command = format!("codex voice resume {thread_id}");
+    assert!(
+        std::iter::from_fn(|| events.try_recv().ok()).any(|event| matches!(
+            event, AppEvent::BackgroundVoiceError { thread_id: owner, message }
+            if owner == thread_id && message.contains(&command)
+        ))
+    );
 }
 
 #[tokio::test]

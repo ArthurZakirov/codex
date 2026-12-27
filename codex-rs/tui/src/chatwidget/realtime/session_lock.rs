@@ -16,6 +16,7 @@ enum State {
     Initializing,
     Ready,
     Stopped(&'static str),
+    StaleLogin(ThreadId),
 }
 
 pub(super) struct SessionLock {
@@ -41,14 +42,22 @@ impl SessionLock {
                 },
                 Err(error) => Err(error),
             };
-            let message = match result {
-                Ok(()) => "Voice stopped because your session locked.",
+            let stopped = match result {
+                Ok(()) => State::Stopped("Voice stopped because your session locked."),
                 Err(error) => {
                     tracing::debug!(%error, "session lock observer failed");
-                    "Voice conversation stopped because session lock monitoring failed."
+                    if error.to_string()
+                        == "current login session is not the active console session"
+                    {
+                        State::StaleLogin(thread_id)
+                    } else {
+                        State::Stopped(
+                            "Voice is off because the screen lock state is unavailable. Unlock your computer and retry Voice. If this persists, resume this chat in a fresh terminal.",
+                        )
+                    }
                 }
             };
-            state_tx.send_replace(State::Stopped(message));
+            state_tx.send_replace(stopped);
             tx.send(AppEvent::RealtimeSessionLockStopped { thread_id });
         });
         Self { state, task }
@@ -89,10 +98,14 @@ impl ChatWidget {
         let Some(observer) = &self.realtime_conversation.session_lock else {
             return;
         };
-        let State::Stopped(message) = *observer.state.borrow() else {
-            return;
+        let message = match *observer.state.borrow() {
+            State::StaleLogin(thread) => format!(
+                "Voice is off. This terminal cannot verify the active Mac login. Open a fresh terminal tab and run: codex voice resume {thread}"
+            ),
+            State::Stopped(message) => message.to_owned(),
+            _ => return,
         };
         self.stop_realtime_conversation();
-        self.add_realtime_error(message.into());
+        self.add_realtime_error(message);
     }
 }

@@ -218,6 +218,8 @@ impl ChatWidget {
             #[cfg(target_os = "macos")]
             voice_focus_background: false,
             #[cfg(target_os = "macos")]
+            pending_focus_reply: None,
+            #[cfg(target_os = "macos")]
             voice_handoff_request: None,
             realtime_conversation_available_for_thread: false,
             safety_buffering: SafetyBufferingState::default(),

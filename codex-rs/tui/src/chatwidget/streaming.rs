@@ -610,6 +610,7 @@ impl ChatWidget {
                 &item.id,
                 &parsed.visible_markdown,
                 from_replay,
+                matches!(item.phase, Some(MessagePhase::FinalAnswer) | None),
             );
             self.transcript
                 .record_agent_markdown(parsed.visible_markdown.clone(), message);
