@@ -607,6 +607,20 @@ fn watch_session_lock(
 }
 
 #[tokio::test]
+async fn unavailable_lock_monitor_never_starts_the_microphone() {
+    let (chat, _, _events, _ops) = make_chatwidget_manual_with_sender().await;
+    let observer = SessionLock::observe(ThreadId::new(), chat.app_event_tx.clone(), async {
+        anyhow::bail!("current login session is not the active console session")
+    });
+    let (opened, microphone) = tokio::sync::oneshot::channel();
+    let abort = observer.start_media(move |_| {
+        let _ = opened.send(());
+    });
+    assert!(microphone.await.is_err());
+    assert!(abort.is_aborted());
+}
+
+#[tokio::test]
 async fn already_locked_session_prevents_microphone_startup() {
     let (chat, _, _events, _ops) = make_chatwidget_manual_with_sender().await;
     let observer = SessionLock::observe(ThreadId::new(), chat.app_event_tx.clone(), async {

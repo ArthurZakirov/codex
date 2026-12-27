@@ -26,6 +26,16 @@ pub(crate) async fn observe() -> anyhow::Result<Activation> {
 
     #[cfg(any(target_os = "macos", windows))]
     {
+        // Retry only before opening media. Never delay stopping an active microphone.
+        #[cfg(target_os = "macos")]
+        let initially_locked = match is_locked() {
+            Ok(locked) => locked,
+            Err(_) => {
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                is_locked()?
+            }
+        };
+        #[cfg(windows)]
         let initially_locked = is_locked()?;
         Ok(Box::pin(async move {
             if initially_locked {

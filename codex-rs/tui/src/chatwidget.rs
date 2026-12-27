@@ -659,6 +659,8 @@ pub(crate) struct ChatWidget {
     #[cfg(target_os = "macos")]
     voice_focus_background: bool,
     #[cfg(target_os = "macos")]
+    pending_focus_reply: Option<(ThreadId, String, String, String)>,
+    #[cfg(target_os = "macos")]
     voice_handoff_request: Option<std::fs::File>,
     realtime_conversation_available_for_thread: bool,
     safety_buffering: SafetyBufferingState,

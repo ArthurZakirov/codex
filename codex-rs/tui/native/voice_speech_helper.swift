@@ -177,7 +177,16 @@ private final class SpeechService: NSObject, NSSpeechSynthesizerDelegate, AVAudi
             player?.pause()
         case "RESUME":
             paused = false
-            if let player, !player.isPlaying { _ = player.play() }
+            if let player, !player.isPlaying, !player.play() {
+                let position = player.currentTime
+                player.prepareToPlay()
+                player.currentTime = position
+                guard player.play() else {
+                    clearPlayback()
+                    emit("ERROR\tCannot resume audio. Check Sound output, then click the current paragraph to restart it.")
+                    exit(1)
+                }
+            }
         case "RATE":
             if fields.count == 2, let rate = Float(fields[1]), rate > 0 {
                 synthesizer.rate = rate
@@ -217,7 +226,7 @@ private final class SpeechService: NSObject, NSSpeechSynthesizerDelegate, AVAudi
             guard AudioFileGetProperty(audioFile, kAudioFilePropertyDataOffset, &size, &dataOffset) == noErr else {
                 throw CocoaError(.fileReadCorruptFile)
             }
-            let output = try AVAudioPlayer(contentsOf: url)
+            let output = try AVAudioPlayer(data: try Data(contentsOf: url))
             expandPhraseCues(audioEnd: dataOffset + Int64(output.duration * bytesPerSecond))
             guard output.prepareToPlay(), let index = starts.firstIndex(of: base) else { throw CocoaError(.fileReadUnknown) }
             buffered = (output, cues, dataOffset, bytesPerSecond, index)
