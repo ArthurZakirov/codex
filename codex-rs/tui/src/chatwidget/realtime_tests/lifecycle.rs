@@ -624,8 +624,10 @@ fn watch_session_lock(
 
 #[tokio::test]
 async fn unavailable_lock_monitor_never_starts_the_microphone() {
-    let (chat, _, _events, _ops) = make_chatwidget_manual_with_sender().await;
-    let observer = SessionLock::observe(ThreadId::new(), chat.app_event_tx.clone(), async {
+    let (mut chat, _, mut events, _ops) = make_chatwidget_manual_with_sender().await;
+    let thread_id = activate_voice(&mut chat);
+    chat.park_voice();
+    let observer = SessionLock::observe(thread_id, chat.app_event_tx.clone(), async {
         anyhow::bail!("current login session is not the active console session")
     });
     let (opened, microphone) = tokio::sync::oneshot::channel();
@@ -634,6 +636,15 @@ async fn unavailable_lock_monitor_never_starts_the_microphone() {
     });
     assert!(microphone.await.is_err());
     assert!(abort.is_aborted());
+    chat.realtime_conversation.session_lock = Some(observer);
+    chat.stop_if_session_locked();
+    let command = format!("codex voice resume {thread_id}");
+    assert!(
+        std::iter::from_fn(|| events.try_recv().ok()).any(|event| matches!(
+            event, AppEvent::BackgroundVoiceError { thread_id: owner, message }
+            if owner == thread_id && message.contains(&command)
+        ))
+    );
 }
 
 #[tokio::test]
