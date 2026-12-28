@@ -1,17 +1,14 @@
 mod answered_question;
 pub use answered_question::AnsweredQuestion;
-mod additional_context;
 mod annotated_content;
 mod fragment;
 mod recap_prompt;
 mod side_conversation;
 
-pub use additional_context::AdditionalContextDeveloperFragment;
-pub use additional_context::AdditionalContextToolOutput;
-pub use additional_context::AdditionalContextUserFragment;
-pub use additional_context::MAX_ADDITIONAL_CONTEXT_VALUE_TOKENS;
 pub use annotated_content::AnnotatedContent;
+pub use annotated_content::UNAVAILABLE_IMAGE_TEXT;
 pub use annotated_content::message_from_parts;
+pub use annotated_content::replace_unavailable_message_images;
 pub use annotated_content::set_annotated_content;
 pub use annotated_content::to_annotated_content;
 pub use annotated_content::truncate_annotated_text;

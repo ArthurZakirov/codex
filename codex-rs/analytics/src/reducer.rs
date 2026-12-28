@@ -74,7 +74,6 @@ use crate::events::codex_compaction_event_params;
 use crate::events::codex_goal_event_params;
 use crate::events::codex_hook_run_metadata;
 use crate::events::codex_plugin_install_requested_metadata;
-use crate::events::codex_plugin_metadata;
 use crate::events::codex_plugin_used_metadata;
 use crate::events::plugin_state_event_type;
 use crate::events::subagent_source_name;
@@ -123,6 +122,9 @@ use crate::facts::TurnTokenUsageFact;
 use crate::guardian_v2::GuardianV2EventKind;
 use crate::guardian_v2::GuardianV2EventParams;
 use crate::guardian_v2::GuardianV2EventRequest;
+use crate::mcp_runtime_refresh::McpRuntimeRefreshEvent;
+use crate::mcp_runtime_refresh::McpRuntimeRefreshEventParams;
+use crate::mcp_runtime_refresh::McpRuntimeRefreshEventRequest;
 use crate::now_unix_millis;
 use crate::now_unix_seconds;
 use crate::option_i64_to_u64;
@@ -163,13 +165,16 @@ use codex_git_utils::SanitizedGitUrl;
 use codex_git_utils::get_git_origin_url;
 use codex_git_utils::get_git_repo_root;
 use codex_login::default_client::originator;
+use codex_protocol::approvals::SANDBOX_RETRY_APPROVAL_PREFIX;
 use codex_protocol::config_types::ModeKind;
 use codex_protocol::config_types::Personality;
 use codex_protocol::config_types::ReasoningSummary;
+use codex_protocol::error::CodexErrorSubreason;
 use codex_protocol::items::ModelInvocationContext;
 use codex_protocol::items::is_safe_plugin_relative_path;
 use codex_protocol::mcp::is_node_repl_backed_connector;
 use codex_protocol::models::PermissionProfile;
+use codex_protocol::protocol::AskForApproval;
 use codex_protocol::protocol::SessionSource;
 use codex_protocol::protocol::SkillScope;
 use codex_protocol::protocol::ThreadSource;
@@ -212,6 +217,7 @@ pub(crate) fn valid_plugin_measurement_row(row: &PluginMeasurementRow) -> bool {
 // Match the fact queue capacity: analytics must not retain an unlimited number
 // of incomplete turns when lifecycle facts are dropped.
 const MAX_PENDING_TURNS: usize = 256;
+const MAX_PENDING_MCP_RUNTIME_REFRESHES: usize = 256;
 
 #[derive(Default)]
 pub(crate) struct AnalyticsReducer {
@@ -227,6 +233,7 @@ pub(crate) struct AnalyticsReducer {
     item_review_summaries: HashMap<ToolItemKey, ItemReviewSummary>,
     // Bounded to 256 entries, keeping linear lookups small; evict the oldest entry when full.
     pending_mcp_tool_elicitations: VecDeque<(ToolItemKey, ElicitationType)>,
+    pending_mcp_runtime_refreshes: VecDeque<McpRuntimeRefreshEvent>,
 }
 
 struct ConnectionState {
@@ -377,6 +384,12 @@ impl<'a> AnalyticsDropSite<'a> {
         }
     }
 }
+
+type ThreadContext<'a> = (
+    &'a ConnectionState,
+    &'a ThreadAnalyticsState,
+    &'a ThreadMetadataState,
+);
 
 enum MissingAnalyticsContext {
     ThreadConnection,
@@ -776,6 +789,9 @@ impl AnalyticsReducer {
                             },
                         )));
                     }
+                }
+                CustomAnalyticsFact::McpRuntimeRefresh(input) => {
+                    self.ingest_mcp_runtime_refresh(*input, out);
                 }
                 CustomAnalyticsFact::GuardianV2(input) => {
                     let event_type = match &input.kind {
@@ -1339,6 +1355,56 @@ impl AnalyticsReducer {
                 subagent_thread_started_event_request(input),
             ));
         }
+        self.flush_pending_mcp_runtime_refreshes(out);
+    }
+
+    fn ingest_mcp_runtime_refresh(
+        &mut self,
+        input: McpRuntimeRefreshEvent,
+        out: &mut Vec<TrackEventRequest>,
+    ) {
+        if let Some(event) = self.mcp_runtime_refresh_request(&input) {
+            out.push(event);
+            return;
+        }
+        if self.pending_mcp_runtime_refreshes.len() >= MAX_PENDING_MCP_RUNTIME_REFRESHES {
+            self.pending_mcp_runtime_refreshes.pop_front();
+        }
+        self.pending_mcp_runtime_refreshes.push_back(input);
+    }
+
+    fn flush_pending_mcp_runtime_refreshes(&mut self, out: &mut Vec<TrackEventRequest>) {
+        let pending = std::mem::take(&mut self.pending_mcp_runtime_refreshes);
+        for input in pending {
+            if let Some(event) = self.mcp_runtime_refresh_request(&input) {
+                out.push(event);
+            } else {
+                self.pending_mcp_runtime_refreshes.push_back(input);
+            }
+        }
+    }
+
+    fn mcp_runtime_refresh_request(
+        &self,
+        input: &McpRuntimeRefreshEvent,
+    ) -> Option<TrackEventRequest> {
+        let (connection, thread, metadata) = self.thread_context(&input.thread_id).ok()?;
+        Some(TrackEventRequest::McpRuntimeRefresh(Box::new(
+            McpRuntimeRefreshEventRequest {
+                event_type: "codex_mcp_runtime_refresh_event",
+                event_params: McpRuntimeRefreshEventParams {
+                    thread_id: input.thread_id.clone(),
+                    session_id: metadata.session_id.clone(),
+                    app_server_client: thread.app_server_client(connection),
+                    runtime: connection.runtime.clone(),
+                    reasons: input.reasons.clone(),
+                    occurred_at_ms: input.occurred_at_ms,
+                    thread_source: metadata.thread_source.clone(),
+                    subagent_source: metadata.subagent_source.clone(),
+                    parent_thread_id: metadata.parent_thread_id.clone(),
+                },
+            },
+        )))
     }
 
     fn ingest_guardian_review(
@@ -1608,8 +1674,8 @@ impl AnalyticsReducer {
     ) {
         let PluginStateChangedInput { plugin, state } = input;
         let event = CodexPluginEventRequest {
-            event_type: plugin_state_event_type(state),
-            event_params: codex_plugin_metadata(plugin),
+            event_type: plugin_state_event_type(&state),
+            event_params: plugin.into(),
         };
         out.push(match state {
             PluginState::Installed => TrackEventRequest::PluginInstalled(event),
@@ -1634,7 +1700,7 @@ impl AnalyticsReducer {
             CodexPluginInstallFailedEventRequest {
                 event_type: "codex_plugin_install_failed",
                 event_params: CodexPluginInstallFailedMetadata {
-                    plugin: codex_plugin_metadata(plugin),
+                    plugin: plugin.into(),
                     source,
                     error_type,
                     sub_error_type,
@@ -1786,15 +1852,20 @@ impl AnalyticsReducer {
                         .and_then(|network| network.enabled)
                         .unwrap_or(false);
                 let requested_additional_permissions = params.additional_permissions.is_some();
+                let is_retry = params
+                    .approval_id
+                    .as_deref()
+                    .is_some_and(|id| id.starts_with(SANDBOX_RETRY_APPROVAL_PREFIX));
                 let trigger = if is_stdin_review {
                     ReviewTrigger::Initial
                 } else if params.kind != CommandExecutionApprovalKind::HumanCommand
                     && params.approval_id.is_some()
+                    && !is_retry
                 {
                     ReviewTrigger::ExecveIntercept
                 } else if requested_network_access {
                     ReviewTrigger::NetworkPolicyDenial
-                } else if requested_additional_permissions {
+                } else if is_retry || requested_additional_permissions {
                     ReviewTrigger::SandboxDenial
                 } else {
                     ReviewTrigger::Initial
@@ -2476,11 +2547,12 @@ impl AnalyticsReducer {
         out: &mut Vec<TrackEventRequest>,
     ) {
         let session_source: SessionSource = thread.source.into();
-        let is_worktree =
-            codex_git_utils::repository_identity(thread.cwd.as_path()).and_then(|_| {
-                codex_git_utils::get_git_repo_root(thread.cwd.canonicalize().ok()?.as_path())
-                    .map(|root| root.join(".git").is_file())
-            });
+        let is_worktree = thread.cwd.to_inferred_path_uri().and_then(|cwd| {
+            let cwd = cwd.to_abs_path().ok()?;
+            codex_git_utils::repository_identity(cwd.as_path())?;
+            codex_git_utils::get_git_repo_root(cwd.canonicalize().ok()?.as_path())
+                .map(|root| root.join(".git").is_file())
+        });
         let session_id = thread.session_id;
         let thread_id = thread.id;
         let parent_thread_id = thread.parent_thread_id;
@@ -2522,6 +2594,7 @@ impl AnalyticsReducer {
                 },
             },
         ));
+        self.flush_pending_mcp_runtime_refreshes(out);
     }
 
     fn ingest_compaction(&mut self, input: CodexCompactionEvent, out: &mut Vec<TrackEventRequest>) {
@@ -2886,39 +2959,39 @@ impl AnalyticsReducer {
         thread.connection_id
     }
 
-    fn thread_connection_or_warn(
-        &self,
-        drop_site: AnalyticsDropSite<'_>,
-    ) -> Option<&ConnectionState> {
-        let Some(connection_id) = self.thread_connection_id(drop_site.thread_id) else {
-            warn_missing_analytics_context(&drop_site, MissingAnalyticsContext::ThreadConnection);
-            return None;
-        };
-        let Some(connection_state) = self.connections.get(&connection_id) else {
-            warn_missing_analytics_context(
-                &drop_site,
-                MissingAnalyticsContext::Connection { connection_id },
-            );
-            return None;
-        };
-        Some(connection_state)
-    }
-
     fn thread_context_or_warn(
         &self,
         drop_site: AnalyticsDropSite<'_>,
-    ) -> Option<(
-        &ConnectionState,
-        &ThreadAnalyticsState,
-        &ThreadMetadataState,
-    )> {
-        let connection_state = self.thread_connection_or_warn(drop_site)?;
-        let thread_state = self.threads.get(drop_site.thread_id)?;
-        let Some(thread_metadata) = thread_state.metadata.as_ref() else {
-            warn_missing_analytics_context(&drop_site, MissingAnalyticsContext::ThreadMetadata);
-            return None;
-        };
-        Some((connection_state, thread_state, thread_metadata))
+    ) -> Option<ThreadContext<'_>> {
+        match self.thread_context(drop_site.thread_id) {
+            Ok(context) => Some(context),
+            Err(missing) => {
+                warn_missing_analytics_context(&drop_site, missing);
+                None
+            }
+        }
+    }
+
+    fn thread_context(
+        &self,
+        thread_id: &str,
+    ) -> Result<ThreadContext<'_>, MissingAnalyticsContext> {
+        let connection_id = self
+            .thread_connection_id(thread_id)
+            .ok_or(MissingAnalyticsContext::ThreadConnection)?;
+        let connection = self
+            .connections
+            .get(&connection_id)
+            .ok_or(MissingAnalyticsContext::Connection { connection_id })?;
+        let thread = self
+            .threads
+            .get(thread_id)
+            .ok_or(MissingAnalyticsContext::ThreadConnection)?;
+        let metadata = thread
+            .metadata
+            .as_ref()
+            .ok_or(MissingAnalyticsContext::ThreadMetadata)?;
+        Ok((connection, thread, metadata))
     }
 }
 
@@ -3110,6 +3183,7 @@ fn tool_item_event(input: ToolItemEventInput<'_>) -> Option<TrackEventRequest> {
         ThreadItemPayload::CommandExecution {
             id,
             sandbox_type,
+            executor_environment_id,
             plugin_id,
             script_path,
             source,
@@ -3144,6 +3218,7 @@ fn tool_item_event(input: ToolItemEventInput<'_>) -> Option<TrackEventRequest> {
                 CodexCommandExecutionEventRequest {
                     event_type: "codex_command_execution_event",
                     event_params: CodexCommandExecutionEventParams {
+                        executor_environment_id: executor_environment_id.clone(),
                         sandbox_backend: sandbox_type
                             .map(|sandbox| sandbox.as_metric_tag().to_string()),
                         model_slug: model_context.map(|context| context.model_slug.clone()),
@@ -3986,6 +4061,7 @@ fn codex_turn_event_params(
         guardian_v2_enabled,
         multi_agent_version,
         sandbox_network_access,
+        windows_mxc_opt_out,
         collaboration_mode,
         personality,
         workspace_kind,
@@ -4005,6 +4081,37 @@ fn codex_turn_event_params(
     } = profile;
     let token_usage = turn_state.token_usage.clone();
     let codex_error = turn_state.codex_error.as_ref();
+    let codex_error_subreason = match (
+        completed.status,
+        &completed.turn_error,
+        codex_error.and_then(|error| error.subreason),
+    ) {
+        (
+            Some(TurnStatus::Failed),
+            Some(CodexErrorInfo::HttpConnectionFailed {
+                http_status_code: Some(403),
+            }),
+            Some(reason @ CodexErrorSubreason::RequestAuthorizationDenied),
+        )
+        | (
+            Some(TurnStatus::Failed),
+            Some(CodexErrorInfo::ModelNotFound),
+            Some(reason @ CodexErrorSubreason::ModelNotInAccessibleCatalog),
+        )
+        | (
+            Some(TurnStatus::Failed),
+            Some(CodexErrorInfo::Other),
+            Some(reason @ CodexErrorSubreason::UnsupportedValue),
+        )
+        | (
+            Some(TurnStatus::Failed),
+            Some(CodexErrorInfo::ResponseTooManyFailedAttempts {
+                http_status_code: Some(429),
+            }),
+            Some(reason @ CodexErrorSubreason::RouteRateLimitExceeded),
+        ) => Some(reason),
+        _ => None,
+    };
     CodexTurnEventParams {
         critical_path: critical_path.into(),
         thread_id,
@@ -4035,10 +4142,17 @@ fn codex_turn_event_params(
             .map(|value| value.to_string())
             .unwrap_or_else(|| "default".to_string()),
         approval_policy: approval_policy.to_string(),
+        granular_approval_config: match approval_policy {
+            AskForApproval::Granular(config) => Some(config),
+            AskForApproval::UnlessTrusted | AskForApproval::OnRequest | AskForApproval::Never => {
+                None
+            }
+        },
         approvals_reviewer: approvals_reviewer.to_string(),
         guardian_v2_enabled,
         multi_agent_version,
         sandbox_network_access,
+        windows_mxc_opt_out,
         collaboration_mode: Some(collaboration_mode_mode(collaboration_mode)),
         personality: personality_mode(personality),
         workspace_kind,
@@ -4050,6 +4164,7 @@ fn codex_turn_event_params(
             .explicit_client_interrupt_requested_at_ms,
         turn_error: completed.turn_error,
         codex_error_kind: codex_error.map(|error| error.kind),
+        codex_error_subreason,
         codex_error_http_status_code: codex_error.and_then(|error| error.http_status_code),
         usage_limit_window_minutes: codex_error.and_then(|error| error.usage_limit_window_minutes),
         steer_count: Some(turn_state.steer_count),
@@ -4224,6 +4339,7 @@ mod tests {
     use codex_protocol::permissions::FileSystemSandboxPolicy;
     use codex_protocol::permissions::NetworkSandboxPolicy;
     use pretty_assertions::assert_eq;
+    use std::sync::Arc;
 
     #[tokio::test]
     async fn pending_classifications_evict_oldest_and_clean_up() {
@@ -4402,7 +4518,7 @@ mod tests {
                 text: "ok".to_string(),
             },
             DynamicToolCallOutputContentItem::InputImage {
-                image_url: "data:image/png;base64,AAA".to_string(),
+                image_url: Arc::from("data:image/png;base64,AAA"),
             },
             DynamicToolCallOutputContentItem::InputAudio {
                 audio_url: "data:audio/wav;base64,YXVkaW8=".to_string(),

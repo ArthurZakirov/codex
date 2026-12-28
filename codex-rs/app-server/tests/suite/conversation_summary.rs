@@ -23,6 +23,7 @@ use codex_protocol::ThreadId;
 use codex_protocol::models::BaseInstructions;
 use codex_protocol::protocol::SessionSource;
 use codex_protocol::protocol::ThreadMemoryMode;
+use codex_rollout::RolloutImageMode;
 use codex_thread_store::CreateThreadParams;
 use codex_thread_store::InMemoryThreadStore;
 use codex_thread_store::ThreadPersistenceMetadata;
@@ -139,6 +140,8 @@ async fn get_conversation_summary_by_thread_id_reads_pathless_store_thread() -> 
             multi_agent_version: None,
             history_mode: Default::default(),
             history_base: None,
+            last_inherited_turn_id: None,
+            inherited_history_visibility: Default::default(),
             subagent_history_start_ordinal: None,
             initial_window_id: codex_protocol::ContextWindowId::new_uuid_v7(),
             runtime_workspace_roots: None,
@@ -146,6 +149,7 @@ async fn get_conversation_summary_by_thread_id_reads_pathless_store_thread() -> 
                 cwd: None,
                 model_provider: "test-provider".to_string(),
                 memory_mode: ThreadMemoryMode::Disabled,
+                rollout_image_mode: RolloutImageMode::Inline,
             },
         })
         .await?;

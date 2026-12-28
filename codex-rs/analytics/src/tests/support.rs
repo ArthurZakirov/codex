@@ -120,6 +120,7 @@ pub(super) fn sample_thread_with_metadata(
         section_entered_at: None,
         project_id: None,
         daybreak_enabled: None,
+        daybreak_program_propagation_enrolled: None,
         history_mode: Default::default(),
         model_provider: "openai".to_string(),
         model: None,
@@ -129,7 +130,7 @@ pub(super) fn sample_thread_with_metadata(
         recency_at: Some(2),
         status: AppServerThreadStatus::Idle,
         path: None,
-        cwd: test_path_buf("/tmp").abs(),
+        cwd: test_path_buf("/tmp").abs().into(),
         cli_version: "0.0.0".to_string(),
         source,
         can_accept_direct_input: None,
@@ -148,6 +149,7 @@ pub(super) fn sample_thread_start_response(
     model: &str,
 ) -> ClientResponsePayload {
     ClientResponsePayload::ThreadStart(ThreadStartResponse {
+        isolated_dynamic_tools: false,
         disabled_plugin_ids: Vec::new(),
         thread: sample_thread_with_metadata(
             thread_id,
@@ -159,7 +161,7 @@ pub(super) fn sample_thread_start_response(
         model: model.to_string(),
         model_provider: "openai".to_string(),
         service_tier: None,
-        cwd: test_path_buf("/tmp").abs(),
+        cwd: test_path_buf("/tmp").abs().into(),
         runtime_workspace_roots: Vec::new(),
         instruction_sources: Vec::new(),
         approval_policy: AppServerAskForApproval::OnRequest,
@@ -225,7 +227,7 @@ pub(super) fn sample_thread_resume_response_with_source(
         model: model.to_string(),
         model_provider: "openai".to_string(),
         service_tier: None,
-        cwd: test_path_buf("/tmp").abs(),
+        cwd: test_path_buf("/tmp").abs().into(),
         runtime_workspace_roots: Vec::new(),
         instruction_sources: Vec::new(),
         approval_policy: AppServerAskForApproval::OnRequest,
@@ -238,6 +240,7 @@ pub(super) fn sample_thread_resume_response_with_source(
         initial_turns_page: None,
         turns_backwards_cursor: None,
         items_backwards_cursor: None,
+        items_revision: None,
     })
 }
 
@@ -254,7 +257,7 @@ pub(super) fn sample_turn_start_request(thread_id: &str, request_id: i64) -> Cli
                 },
                 UserInput::Image {
                     image: ImageReference::Inline {
-                        url: "https://example.com/a.png".to_string(),
+                        url: Arc::from("https://example.com/a.png"),
                     },
                     detail: None,
                 },
@@ -268,6 +271,7 @@ pub(super) fn sample_turn_start_response(turn_id: &str) -> ClientResponsePayload
     ClientResponsePayload::TurnStart(codex_app_server_protocol::TurnStartResponse {
         turn: Turn {
             id: turn_id.to_string(),
+            client_turn_id: None,
             root_turn_id: None,
             items_view: codex_app_server_protocol::TurnItemsView::Full,
             items: vec![],
@@ -288,6 +292,7 @@ pub(super) fn sample_turn_started_notification(
         thread_id: thread_id.to_string(),
         turn: Turn {
             id: turn_id.to_string(),
+            client_turn_id: None,
             root_turn_id: None,
             items_view: codex_app_server_protocol::TurnItemsView::Full,
             items: vec![],
@@ -326,6 +331,7 @@ pub(super) fn sample_turn_completed_notification(
         thread_id: thread_id.to_string(),
         turn: Turn {
             id: turn_id.to_string(),
+            client_turn_id: None,
             root_turn_id: None,
             items_view: codex_app_server_protocol::TurnItemsView::Full,
             items: vec![],
@@ -368,6 +374,7 @@ pub(super) fn sample_turn_resolved_config(
         guardian_v2_enabled: false,
         multi_agent_version: codex_protocol::protocol::MultiAgentVersion::Disabled,
         sandbox_network_access: true,
+        windows_mxc_opt_out: false,
         collaboration_mode: ModeKind::Plan,
         personality: None,
         workspace_kind: None,
@@ -659,6 +666,7 @@ pub(super) fn sample_command_execution_item_with_id(
     ThreadItemPayload::CommandExecution {
         model_context: None,
         sandbox_type: None,
+        executor_environment_id: None,
         id: id.to_string(),
         plugin_id: None,
         script_path: None,

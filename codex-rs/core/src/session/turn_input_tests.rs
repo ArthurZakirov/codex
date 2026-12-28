@@ -1,12 +1,11 @@
 use super::*;
 use crate::config::Constrained;
 use crate::session::step_settings::StepSettingsUpdate;
+use crate::session::tests::NeverEndingTask;
 use crate::session::tests::make_session_and_context;
 use crate::session::tests::make_session_and_context_with_rx;
-use crate::session::turn_context::TurnContext;
+use crate::session::tests::submit_steer_only;
 use crate::state::TaskKind;
-use crate::tasks::SessionTask;
-use crate::tasks::SessionTaskResult;
 use codex_features::Feature;
 use codex_protocol::AgentPath;
 use codex_protocol::config_types::ApprovalsReviewer;
@@ -19,6 +18,9 @@ use codex_protocol::models::ContentItem;
 use codex_protocol::models::ResponseItem;
 use codex_protocol::openai_models::ReasoningEffort;
 use codex_protocol::protocol::AskForApproval;
+use codex_protocol::protocol::CodexErrorInfo;
+use codex_protocol::protocol::ErrorEvent;
+use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::InterAgentCommunication;
 use codex_protocol::protocol::ThreadSettingsOverrides;
 use codex_protocol::protocol::TurnAbortReason;
@@ -27,40 +29,7 @@ use codex_utils_absolute_path::AbsolutePathBuf;
 use core_test_support::test_codex::local_selections;
 use pretty_assertions::assert_eq;
 use test_case::test_case;
-use tokio::time::sleep;
-use tokio_util::sync::CancellationToken;
-
-#[derive(Clone, Copy)]
-struct NeverEndingTask {
-    kind: TaskKind,
-    listen_to_cancellation_token: bool,
-}
-
-impl SessionTask for NeverEndingTask {
-    fn kind(&self) -> TaskKind {
-        self.kind
-    }
-
-    fn span_name(&self) -> &'static str {
-        "session_task.turn_input_test"
-    }
-
-    async fn run(
-        self: Arc<Self>,
-        _session: Arc<Session>,
-        _ctx: Arc<TurnContext>,
-        _input: Vec<TurnInput>,
-        cancellation_token: CancellationToken,
-    ) -> SessionTaskResult {
-        if self.listen_to_cancellation_token {
-            cancellation_token.cancelled().await;
-            return Ok(None);
-        }
-        loop {
-            sleep(std::time::Duration::from_secs(60)).await;
-        }
-    }
-}
+use uuid::Uuid;
 
 fn user_message(text: &str) -> ResponseItem {
     ResponseItem::Message {
@@ -90,26 +59,6 @@ async fn submit_start_only(
     .expect("start-only submission should be valid")
 }
 
-async fn submit_steer_only(
-    session: &Arc<Session>,
-    input: Vec<ResolvedUserInput>,
-    expected_turn_id: &str,
-) -> TurnInputSubmission {
-    handle(
-        session,
-        TurnInputRequest::new(SubmittedTurnInput::UserInput {
-            content: input,
-            client_id: None,
-        }),
-        TurnInputMode::Steer {
-            expected_turn_id: expected_turn_id.to_string(),
-        },
-        "test-submission".to_string(),
-    )
-    .await
-    .expect("steer-only submission should be valid")
-}
-
 #[tokio::test]
 #[expect(
     clippy::await_holding_invalid_type,
@@ -124,10 +73,7 @@ async fn steering_does_not_wait_for_realtime_history() {
         .spawn_task(
             Arc::clone(&turn_context),
             Vec::new(),
-            NeverEndingTask {
-                kind: TaskKind::Regular,
-                listen_to_cancellation_token: true,
-            },
+            NeverEndingTask::regular(),
         )
         .await;
 
@@ -217,10 +163,7 @@ async fn start_only_rejects_active_turn_without_injecting() {
         .spawn_task(
             Arc::clone(&turn_context),
             Vec::new(),
-            NeverEndingTask {
-                kind: TaskKind::Regular,
-                listen_to_cancellation_token: true,
-            },
+            NeverEndingTask::regular(),
         )
         .await;
 
@@ -234,7 +177,7 @@ async fn start_only_rejects_active_turn_without_injecting() {
         submission
     );
     assert_eq!(
-        Vec::<TurnInput>::new(),
+        Vec::<InputQueueEntry>::new(),
         session
             .input_queue
             .get_pending_input(&session.active_turn)
@@ -281,10 +224,7 @@ async fn recovery_rejects_active_turn_without_injecting_or_applying_settings() {
         .spawn_task(
             Arc::clone(&turn_context),
             Vec::new(),
-            NeverEndingTask {
-                kind: TaskKind::Regular,
-                listen_to_cancellation_token: true,
-            },
+            NeverEndingTask::regular(),
         )
         .await;
 
@@ -321,7 +261,7 @@ async fn recovery_rejects_active_turn_without_injecting_or_applying_settings() {
             .get_pending_input(&session.active_turn)
             .await
             .0,
-        Vec::<TurnInput>::new()
+        Vec::<InputQueueEntry>::new()
     );
 
     session.abort_all_tasks(TurnAbortReason::Interrupted).await;
@@ -395,7 +335,7 @@ async fn start_only_rejects_current_plan_before_validating_settings() {
     assert_eq!(session.thread_settings_snapshot().await, desired_settings);
     assert!(session.active_turn.lock().await.is_none());
     assert_eq!(
-        Vec::<TurnInput>::new(),
+        Vec::<InputQueueEntry>::new(),
         session
             .input_queue
             .get_pending_input(&session.active_turn)
@@ -631,7 +571,7 @@ async fn automatic_admission_rechecks_plan_mode_without_committing_sparse_settin
     // rejection and its positive control inspect MCP's dirty state.
     let _mcp_refresh = session
         .mcp_refresh
-        .acquire()
+        .acquire("test")
         .await
         .expect("acquire MCP refresh gate");
     session.mcp_refresh.take_pending();
@@ -669,7 +609,7 @@ async fn automatic_admission_rechecks_plan_mode_without_committing_sparse_settin
             .get_pending_input(&session.active_turn)
             .await
             .0,
-        Vec::<TurnInput>::new()
+        Vec::<InputQueueEntry>::new()
     );
 
     // The rejected candidate is valid and would have real runtime effects if
@@ -752,7 +692,6 @@ async fn admission_revalidates_constraints_before_committing(kind: TurnStartKind
             misalignment: None,
             message: expected_message,
             codex_error_info: Some(CodexErrorInfo::BadRequest),
-            rejected_audio_file_ids: Vec::new(),
         }]
     );
     assert_eq!(session.thread_settings_snapshot().await, desired_settings);
@@ -763,7 +702,7 @@ async fn admission_revalidates_constraints_before_committing(kind: TurnStartKind
             .get_pending_input(&session.active_turn)
             .await
             .0,
-        Vec::<TurnInput>::new()
+        Vec::<InputQueueEntry>::new()
     );
 }
 
@@ -895,6 +834,59 @@ async fn agent_message_wake_reservation_preserves_existing_boundaries(
     if interrupted {
         session.mark_interrupted();
     }
+    assert_leaves_worker_mail_queued(&Arc::new(session)).await;
+}
+
+#[tokio::test]
+async fn suspension_prevents_a_wake_while_joining_the_worker() {
+    let (mut session, turn, _events) = make_session_and_context_with_rx().await;
+    let setup = Arc::get_mut(&mut session).expect("unique session");
+    setup
+        .features
+        .enable(Feature::WakeOnAgentMessages)
+        .expect("enable agent-message wakes");
+    crate::session::tests::attach_thread_persistence(setup).await;
+    session
+        .spawn_task(turn, Vec::new(), NeverEndingTask::regular())
+        .await;
+    let cancel = session
+        .active_turn
+        .lock()
+        .await
+        .as_ref()
+        .expect("active turn")
+        .task
+        .as_ref()
+        .expect("running task")
+        .cancellation_token
+        .clone();
+
+    // Poll only until suspension has taken the task. Hold the join open while mail arrives.
+    let suspension =
+        crate::session::turn_suspension::suspend_turn_and_shutdown(&session, "suspend".into());
+    tokio::pin!(suspension);
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => {}
+        result = &mut suspension => panic!("suspension ended before joining the worker: {result:?}"),
+    }
+    assert_leaves_worker_mail_queued(&session).await;
+    suspension.await.expect("finish suspension");
+}
+
+#[tokio::test]
+async fn shutdown_prevents_a_late_idle_wake() {
+    let (mut session, _turn_context) = make_session_and_context().await;
+    session
+        .features
+        .enable(Feature::WakeOnAgentMessages)
+        .expect("enable agent-message wakes");
+    let session = Arc::new(session);
+    crate::session::handlers::shutdown_session_runtime(&session).await;
+    assert_leaves_worker_mail_queued(&session).await;
+}
+
+async fn assert_leaves_worker_mail_queued(session: &Arc<Session>) {
     let communication = InterAgentCommunication::new(
         AgentPath::try_from("/root/worker").expect("valid worker path"),
         AgentPath::root(),
@@ -1125,7 +1117,10 @@ async fn steer_preserves_request_origin(
         .input_queue
         .get_pending_input(&session.active_turn)
         .await
-        .0;
+        .0
+        .into_iter()
+        .map(|entry| entry.input)
+        .collect::<Vec<_>>();
     assert_eq!(
         pending,
         vec![TurnInput::UserInput {
@@ -1134,11 +1129,63 @@ async fn steer_preserves_request_origin(
             metadata: crate::session::UserInputMetadata {
                 acceptance_order: Some(0),
                 origin,
+                native_realtime_origin: NativeRealtimeOrigin::Typed,
                 ..Default::default()
             },
         }]
     );
     session.abort_all_tasks(TurnAbortReason::Interrupted).await;
+}
+
+/// Request metadata can never claim someone else's voice session or make an unbound voice handoff typed.
+#[test]
+fn native_realtime_origin_is_derived_from_host_admission() {
+    let mut request = TurnInputRequest::user_input(Vec::new());
+    request.user_input_extension_data.insert(
+        "native_realtime_origin".to_owned(),
+        serde_json::json!({"kind": "voice", "media_call_id": "forged"}),
+    );
+    assert_eq!(
+        user_input_metadata(&mut request, /*realtime_admission*/ None).native_realtime_origin,
+        NativeRealtimeOrigin::Typed,
+    );
+    request.start.turn_trigger = Some("realtime".to_owned());
+    assert_eq!(
+        user_input_metadata(&mut request, /*realtime_admission*/ None).native_realtime_origin,
+        NativeRealtimeOrigin::Ambiguous,
+    );
+    for media_call_id in [Some("invalid/session_a"), None] {
+        assert_eq!(
+            user_input_metadata(
+                &mut request,
+                Some(RealtimeAdmission {
+                    handoff_id: None,
+                    media_call_id,
+                })
+            )
+            .native_realtime_origin,
+            NativeRealtimeOrigin::Ambiguous,
+        );
+    }
+}
+
+#[test]
+fn native_realtime_origin_is_not_restored_from_queued_input() {
+    let metadata = UserInputMetadata {
+        native_realtime_origin: NativeRealtimeOrigin::Voice {
+            media_call_id: "rtc_original".into(),
+        },
+        ..Default::default()
+    };
+    let mut queued = serde_json::to_value(metadata).unwrap();
+    assert!(!queued.to_string().contains("rtc_original"));
+    queued["native_realtime_origin"] =
+        serde_json::json!({"kind":"voice", "media_call_id":"rtc_forged"});
+    let restored: UserInputMetadata = serde_json::from_value(queued).unwrap();
+    assert_eq!(
+        restored.native_realtime_origin,
+        NativeRealtimeOrigin::Ambiguous
+    );
 }
 
 #[test]
@@ -1155,7 +1202,7 @@ fn dictation_metadata_is_captured_per_input_and_removed_from_responses() {
             "false".to_owned(),
         )])));
     assert_eq!(
-        user_input_metadata(&mut request).used_dictation,
+        user_input_metadata(&mut request, /*realtime_admission*/ None).used_dictation,
         Some(false)
     );
     assert_eq!(
@@ -1210,7 +1257,7 @@ async fn scored_prompt_keeps_its_submission_item_id() {
             content,
             client_id,
             metadata,
-        } = input
+        } = input.input
         else {
             panic!("expected admitted user input");
         };
@@ -1223,7 +1270,8 @@ async fn scored_prompt_keeps_its_submission_item_id() {
                 metadata,
                 codex_thread_store::PersistContext::Standard,
             )
-            .await;
+            .await
+            .expect("record user input");
     }
     let history = session.clone_history().await;
     let ids: Vec<_> = history

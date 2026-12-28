@@ -27,6 +27,18 @@ pub(super) async fn run_compaction(
     candidate: Option<BackgroundCompactionCandidate>,
     fallback: CompactionFallback,
 ) -> CodexResult<bool> {
+    let candidate = if candidate.is_none() && fallback != CompactionFallback::Skip {
+        let pending = crate::session::async_compaction::wait_for_pending(sess, step_context);
+        // Let the turn runner record the initial prompt before interrupt cleanup.
+        let prepared = if matches!(compaction_metadata.phase(), CompactionPhase::PreTurn) {
+            pending.or_cancel(&step_context.turn_cancellation).await?
+        } else {
+            pending.await
+        };
+        prepared.map(|candidate| *candidate)
+    } else {
+        candidate
+    };
     let mut installed_prefix = false;
     if let Some(candidate) = candidate {
         let installed = build_and_install_compaction(
@@ -48,7 +60,13 @@ pub(super) async fn run_compaction(
                 &replacement_step_context.turn,
             )
             .await;
-            if !status.token_limit_reached {
+            let input_overflow = match fallback {
+                CompactionFallback::BeforeInput(tokens) => {
+                    status.input_reaches_limit(tokens, /*already_compacted*/ true)
+                }
+                CompactionFallback::Foreground | CompactionFallback::Skip => false,
+            };
+            if !status.token_limit_reached && !input_overflow {
                 return Ok(true);
             }
             // The live suffix can leave an adopted prefix over budget. Try the existing
@@ -181,9 +199,10 @@ async fn build_and_install_compaction(
                 match fallback_result {
                     Ok(attempt) => (attempt, fallback_turn_context),
                     Err(fallback_error)
-                        if crate::responses_retry::is_terminal_sampling_outcome(
-                            &fallback_error,
-                        ) =>
+                        if crate::tasks::ends_turn_as_interrupted(&fallback_error)
+                            || crate::responses_retry::is_terminal_sampling_outcome(
+                                &fallback_error,
+                            ) =>
                     {
                         return Err(fallback_error);
                     }
@@ -210,9 +229,10 @@ async fn build_and_install_compaction(
         analytics_details.active_context_tokens_before = Some(usage.input_tokens);
     }
     let (compacted_history, retained_images) = build_v2_compacted_history(
-        prompt_input,
-        prompt_input_metadata,
+        &ActiveInputContext::from_history(&sess.clone_history().await),
+        (prompt_input, prompt_input_metadata),
         compaction_output,
+        sess.services.model_client.quotes_guardian_replies(),
         sess.features().get(),
         if sess.enabled(Feature::CompactionImageBudget) {
             RetainedImageBudget::Enabled
@@ -240,6 +260,10 @@ async fn build_and_install_compaction(
                 prefix,
                 prefix_context,
                 initial_context,
+                window_prefix_ids: cutoff_world_state
+                    .window_prefix_ids()
+                    .chain(world_state.window_prefix_ids())
+                    .collect(),
                 reset_world_state_sections: world_state
                     .full_context_excluded_section_ids()
                     .chain(cutoff_world_state.full_context_excluded_section_ids())
@@ -322,7 +346,9 @@ async fn reviewer_compaction_hash(sess: &Session, turn_context: &TurnContext) ->
         // reviewer, including model changes accepted while compaction was running.
         let mut review_context = crate::guardian::GuardianReviewContext::from(&review_turn);
         review_context.model_info = review_turn.capture_current_model_info();
-        let (_, reviewer) = crate::guardian::resolve_review_model(sess, &review_context).await;
+        let (_, reviewer) = crate::guardian::resolve_review_model(sess, &review_context)
+            .await
+            .ok()?;
         reviewer.comp_hash.clone()
     } else {
         None

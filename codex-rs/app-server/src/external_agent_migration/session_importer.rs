@@ -33,6 +33,7 @@ use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::MultiAgentVersion;
 use codex_protocol::protocol::ThreadHistoryMode;
 use codex_protocol::protocol::ThreadMemoryMode;
+use codex_rollout::RolloutImageMode;
 use codex_rollout::RolloutItem;
 use codex_rollout::into_persisted_rollout_items;
 use codex_thread_store::AppendThreadItemsParams;
@@ -500,20 +501,29 @@ impl ExternalAgentSessionImporter {
             multi_agent_version: Some(MultiAgentVersion::V1),
             history_mode: ThreadHistoryMode::Legacy,
             history_base: None,
+            last_inherited_turn_id: None,
+            inherited_history_visibility: Default::default(),
             subagent_history_start_ordinal: None,
             initial_window_id: codex_protocol::ContextWindowId::new_uuid_v7(),
             metadata: ThreadPersistenceMetadata {
                 cwd: Some(cwd.clone()),
                 model_provider: model_provider.clone(),
                 memory_mode,
+                rollout_image_mode: RolloutImageMode::Inline,
             },
         };
         rollout_items = into_persisted_rollout_items(rollout_items, ThreadHistoryMode::Legacy);
         let (created_at, updated_at) = rollout_items
             .iter()
             .filter_map(|item| match item {
-                RolloutItem::EventMsg(EventMsg::TurnStarted(event)) => event.started_at,
-                RolloutItem::EventMsg(EventMsg::TurnComplete(event)) => event.completed_at,
+                RolloutItem::EventMsg {
+                    event: EventMsg::TurnStarted(event),
+                    ..
+                } => event.started_at,
+                RolloutItem::EventMsg {
+                    event: EventMsg::TurnComplete(event),
+                    ..
+                } => event.completed_at,
                 _ => None,
             })
             .fold(None, |chronology: Option<(i64, i64)>, timestamp| {

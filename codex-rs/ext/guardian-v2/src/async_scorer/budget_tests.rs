@@ -4,8 +4,14 @@ use crate::async_scorer::conversation::ConversationBackend;
 
 use super::*;
 use crate::async_scorer::authorization::ScoreAuthorization;
+use codex_context_fragments::AnnotatedContent;
+use codex_context_fragments::message_from_parts;
+use codex_guardian_context::MANUAL_APPROVAL_CONTENT_KIND;
+use codex_protocol::models::ContentItemKind;
+use codex_protocol::models::ContentItemMetadata;
 use codex_protocol::models::ImageReference;
 use pretty_assertions::assert_eq;
+use std::sync::Arc;
 
 #[derive(Clone, Copy)]
 enum BudgetOutcome {
@@ -13,7 +19,11 @@ enum BudgetOutcome {
     RequiresSync,
 }
 
-async fn catalog_budget_fixture(base_url: String, window: i64) -> Result<GuardianFailureFixture> {
+async fn catalog_budget_fixture(
+    base_url: String,
+    window: i64,
+    evidence: BudgetEvidence,
+) -> Result<GuardianFailureFixture> {
     let server = responses::start_mock_server().await;
     let test = test_codex()
         .with_model_info_override(MODEL, move |model| {
@@ -29,6 +39,10 @@ async fn catalog_budget_fixture(base_url: String, window: i64) -> Result<Guardia
                 "[features.guardianv2]\nenabled = true\nmax_parent_compaction_tokens = 4096\n[features.guardianv2.review_scope]\ncomputer_use_only = false\n[features.guardianv2.transcript]\ninclude_images = true\n").unwrap();
         })
         .with_config(move |config| {
+            // This case exercises fixed budgeting's all-or-nothing instruction window.
+            if matches!(evidence, BudgetEvidence::UserInstructions) {
+                config.guardian_async_elastic_budget = None;
+            }
             // A smaller parent window must not replace Luna's catalog allowance.
             config.model_context_window = Some(1_000);
             config.approvals_reviewer = ApprovalsReviewer::AutoReview;
@@ -103,7 +117,7 @@ async fn assert_catalog_budget(evidence: BudgetEvidence) -> Result<()> {
         .zip([BudgetOutcome::RequiresSync, BudgetOutcome::Fits])
     {
         let server = responses::start_mock_server().await;
-        let fixture = catalog_budget_fixture(server.uri(), window).await?;
+        let fixture = catalog_budget_fixture(server.uri(), window, evidence).await?;
         let response = responses::mount_sse_once(
             &server,
             responses::sse(vec![
@@ -145,7 +159,7 @@ async fn assert_catalog_budget(evidence: BudgetEvidence) -> Result<()> {
                     unreachable!("user instruction is a message");
                 };
                 content.push(ContentItem::InputImage {
-                    image: ImageReference::Inline { image_url: "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGPgEpEDAABoAD1UCKP3AAAAAElFTkSuQmCC".to_owned() },
+                    image: ImageReference::Inline { image_url: Arc::from("data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGPgEpEDAABoAD1UCKP3AAAAAElFTkSuQmCC") },
                     detail: None,
                 });
                 (None, vec!["optional old commentary ".repeat(/*n*/ 500)])
@@ -155,17 +169,14 @@ async fn assert_catalog_budget(evidence: BudgetEvidence) -> Result<()> {
         let mut history = checkpoint.iter().cloned().collect::<Vec<_>>();
         history.push(user);
         if matches!(evidence, BudgetEvidence::UserInstructions) {
-            history.push(ResponseItem::Message {
-                status: None,
-                encrypted_content: None,
-                id: None,
-                role: "developer".to_owned(),
-                content: vec![ContentItem::InputText {
-                    text: approval.clone(),
-                }],
-                phase: None,
-                internal_chat_message_metadata_passthrough: None,
-            });
+            history.push(message_from_parts(
+                "developer",
+                vec![AnnotatedContent::text(
+                    &approval,
+                    ContentItemKind(MANUAL_APPROVAL_CONTENT_KIND.to_owned()),
+                    ContentItemMetadata::harness(),
+                )],
+            ));
             history.push(user_instruction(restriction));
         }
         history.extend(commentary.into_iter().map(|text| ResponseItem::Message {
@@ -216,7 +227,9 @@ async fn assert_catalog_budget(evidence: BudgetEvidence) -> Result<()> {
                 .map(|cache| Arc::clone(&cache.progress))
                 .unwrap();
             let authorization =
-                ScoreAuthorization::current(&fixture.test.codex, &Default::default()).await;
+                ScoreAuthorization::current(&fixture.test.codex, &Default::default())
+                    .await
+                    .expect("read Guardian authorization");
             seed_cached_score(&progress, thread_store, /*index*/ 0, authorization);
             assert_eq!(
                 cached_approval(
@@ -236,7 +249,9 @@ async fn assert_catalog_budget(evidence: BudgetEvidence) -> Result<()> {
         };
         fixture.registry.tool_lifecycle_contributors()[0]
             .on_tool_start(ToolStartInput {
+                sampling_model: sampling_model(thread_store),
                 serving_assessment: None,
+                guardian_probe: None,
                 permissions: Box::pin(async { Some(Default::default()) }),
                 session_store: &fixture.session_store,
                 thread_store,

@@ -14,8 +14,12 @@ use std::fs;
 use std::path::Path;
 use std::process::Command;
 use std::process::Output;
+use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::Mutex;
+use tokio::io::AsyncBufReadExt;
+use tokio::io::AsyncWriteExt;
+use tokio::io::BufReader;
 
 fn git(cwd: &Path, args: &[&str]) -> anyhow::Result<()> {
     let output = Command::new("git")
@@ -98,6 +102,20 @@ async fn worktree_start_and_fork_use_host_pool_and_preserve_legacy_resume() -> a
         base: None,
     })?;
     let manager = WorktreeManager::new(settings);
+    let mut signed_out = test.cmd();
+    for key in codex_protocol::shell_environment::NON_INHERITABLE_ENV_VARS {
+        signed_out.env_remove(key);
+    }
+    signed_out
+        .env_remove("CODEX_API_KEY")
+        .env_remove("CODEX_ACCESS_TOKEN")
+        .env_remove("OPENAI_API_KEY")
+        .args(["--worktree", "hello"])
+        .assert()
+        .code(1)
+        .stderr(predicates::str::contains("Not logged in"));
+    assert!(manager.list(&source)?.is_empty());
+
     let body = responses::sse(vec![
         responses::ev_response_created("response_1"),
         responses::ev_assistant_message("message_1", "done"),
@@ -376,6 +394,70 @@ async fn worktree_start_and_fork_use_host_pool_and_preserve_legacy_resume() -> a
             assert!(!home.join("worktrees").exists());
         }
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn rejected_thread_start_reports_the_unbound_checkout() -> anyhow::Result<()> {
+    let test = test_codex_exec();
+    let source = test.cwd_path();
+    git(source, &["init", "--quiet"])?;
+    git(
+        source,
+        &["commit", "--allow-empty", "--no-gpg-sign", "-m", "initial"],
+    )?;
+    let config = test.home_path().join("config.toml");
+    fs::write(
+        &config,
+        "features.worktrees = true\nfeatures.memories = true\n",
+    )?;
+
+    let server = responses::start_mock_server().await;
+    let cmd = test.cmd_with_server(&server);
+    let mut child = tokio::process::Command::new(cmd.get_program())
+        .args(cmd.get_args())
+        .envs(cmd.get_envs().filter_map(|(k, v)| v.map(|v| (k, v))))
+        .current_dir(source)
+        .args(["--worktree", "--no-read-memories"])
+        .stdin(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()?;
+
+    // Change the config between checkout creation and the server's thread/start reload.
+    let mut stderr = BufReader::new(child.stderr.as_mut().context("piped stderr")?).lines();
+    loop {
+        let line = stderr
+            .next_line()
+            .await?
+            .context("exec exited before reading stdin")?;
+        if line.contains("Reading prompt from stdin") {
+            break;
+        }
+    }
+    let manager = WorktreeManager::new(WorktreeSettings::for_cli(
+        test.home_path(),
+        /*desktop*/ None,
+    )?);
+    let checkout = manager.list(source)?.pop().context("allocated checkout")?;
+    fs::write(&config, "[invalid")?;
+    child
+        .stdin
+        .as_mut()
+        .context("piped stdin")?
+        .write_all(b"hello")
+        .await?;
+    let output = child.wait_with_output().await?;
+    let error = String::from_utf8(output.stderr)?;
+    assert!(!output.status.success());
+    assert!(error.contains("thread/start"), "{error}");
+    let checkout_root = AbsolutePathBuf::from_absolute_path(&checkout.root)?.canonicalize()?;
+    assert!(
+        error.contains(checkout_root.to_string_lossy().as_ref()),
+        "expected {checkout_root:?} in {error}"
+    );
+    assert!(error.contains("git worktree remove"), "{error}");
+    assert_eq!(manager.owner(&checkout.root)?, None);
     Ok(())
 }
 

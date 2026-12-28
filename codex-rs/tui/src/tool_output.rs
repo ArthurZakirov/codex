@@ -8,6 +8,7 @@ use crate::terminal_hyperlinks::HyperlinkLine;
 use crate::terminal_hyperlinks::LogicalLineSource;
 use crate::terminal_hyperlinks::TerminalHyperlink;
 use crate::terminal_hyperlinks::remap_source_wrapped_line;
+use crate::terminal_hyperlinks::with_detected_web_links;
 use crate::ui_consts::transcript_hint;
 use crate::wrapping::RtOptions;
 use crate::wrapping::word_wrap_line_with_source;
@@ -17,7 +18,7 @@ use ratatui::text::Span;
 use textwrap::WordSplitter;
 
 const PREVIEW_LINES: usize = 3;
-const MAX_PREVIEW_LINE_BYTES: usize = 16 * 1024;
+pub(crate) const MAX_PREVIEW_LINE_BYTES: usize = 16 * 1024;
 
 /// Render a bounded preview with source ranges retained for transcript selection and copying.
 pub(crate) fn tool_output_hyperlink_preview<'a>(
@@ -104,8 +105,13 @@ impl ToolOutputPreview {
             self.omitted += 1;
             self.full = true;
         }
+        let source = if wrapped.len() > 1 {
+            with_detected_web_links(&bounded, truncated)
+        } else {
+            std::borrow::Cow::Borrowed(&bounded)
+        };
         self.lines.extend(remap_source_wrapped_line(
-            &bounded,
+            &source,
             wrapped.into_iter().take(remaining).collect(),
         ));
     }

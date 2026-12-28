@@ -33,6 +33,17 @@ impl ChatWidget {
                 self.app_event_tx
                     .send(crate::app_event::AppEvent::Provider(event));
             }
+            ConfigEditor::ReasoningSummary => {
+                let Some((backend, summary)) = self.config_panel_reasoning_summary else {
+                    self.config_editor_open_failed("Reasoning summary is unavailable.".into());
+                    return;
+                };
+                let keymap = self.bottom_pane.list_keymap();
+                self.bottom_pane
+                    .show_selection_view(crate::config_panel::reasoning_summary(
+                        summary, backend, &keymap,
+                    ));
+            }
             ConfigEditor::Theme => self.open_theme_picker(),
             ConfigEditor::Effects => {
                 let keymap = self.bottom_pane.list_keymap();
@@ -119,6 +130,7 @@ impl ChatWidget {
                 self.status_surface_overrides.status_line_use_colors = None;
             }
             ConfigToggle::AutomaticRecaps
+            | ConfigToggle::AutoCloseCommandCenter
             | ConfigToggle::CollapseTurnDetails
             | ConfigToggle::CopyOnSelectClearSelection
             | ConfigToggle::Notifications
@@ -162,6 +174,7 @@ impl ChatWidget {
                     );
                 }
                 ConfigToggle::AutomaticRecaps
+                | ConfigToggle::AutoCloseCommandCenter
                 | ConfigToggle::CollapseTurnDetails
                 | ConfigToggle::CopyOnSelectClearSelection
                 | ConfigToggle::Notifications
@@ -212,14 +225,17 @@ impl ChatWidget {
     fn config_panel_status(&self) -> ConfigPanelStatus {
         ConfigPanelStatus {
             transcript_mode: self.local_settings.transcript_mode,
-            copy_on_select: self
-                .local_settings
-                .copy_on_select(&codex_terminal_detection::terminal_info()),
+            workspace_enabled: self.local_settings.workspace_enabled(self.config_ref()),
+            copy_on_select: self.local_settings.copy_on_select(),
             right_click_paste: crate::app::PasteEnvironment::detect().status(
                 self.local_settings.tui.right_click_paste,
                 self.local_settings.transcript_mode,
             ),
             custom_notification_filters: self.local_settings.custom_notification_filters,
+            reasoning_summary: self
+                .config_panel_reasoning_summary
+                .map(|(_, summary)| summary)
+                .ok_or("Reconnect or update the connected server to change this setting"),
         }
     }
 

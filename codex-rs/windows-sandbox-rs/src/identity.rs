@@ -13,11 +13,9 @@ use crate::setup::SandboxSetupRequest;
 use crate::setup::SandboxUserRecord;
 use crate::setup::SandboxUsersFile;
 use crate::setup::SetupMarker;
-use crate::setup::gather_read_roots;
-use crate::setup::gather_write_roots_for_permissions;
 use crate::setup::offline_proxy_settings_from_env;
 use crate::setup::run_elevated_setup_with_proxy_settings;
-use crate::setup::run_setup_refresh_with_overrides_and_proxy_settings;
+use crate::setup::run_setup_refresh_inner;
 use crate::setup::sandbox_users_path;
 use crate::setup::setup_marker_path;
 use crate::winutil::local_user_flags;
@@ -278,16 +276,6 @@ pub fn require_logon_sandbox_creds(
     proxy_settings_mode: crate::WindowsSandboxProxySettingsMode,
 ) -> Result<SandboxCreds> {
     let runtime = crate::setup::current_setup_runtime();
-    let needed_read = read_roots_override
-        .map(<[PathBuf]>::to_vec)
-        .unwrap_or_else(|| {
-            gather_read_roots(command_cwd, permissions, env_map, codex_home, runtime)
-        });
-    let needed_write = write_roots_override
-        .map(<[PathBuf]>::to_vec)
-        .unwrap_or_else(|| gather_write_roots_for_permissions(permissions, command_cwd, env_map));
-    // Do not grant the capability token write access to CODEX_HOME/.sandbox; the setup helper
-    // grants the sandbox group access separately through lock_sandbox_dir.
     let request = SandboxSetupRequest {
         permissions,
         command_cwd,
@@ -296,16 +284,18 @@ pub fn require_logon_sandbox_creds(
         proxy_enforced,
     };
     let (creds, offline_proxy_settings) = require_sandbox_account(&request, proxy_settings_mode)?;
-    run_setup_refresh_with_overrides_and_proxy_settings(
+    run_setup_refresh_inner(
         request,
         crate::setup::SetupRootOverrides {
-            read_roots: Some(needed_read),
+            read_roots: read_roots_override.map(<[PathBuf]>::to_vec),
             read_roots_include_platform_defaults,
-            write_roots: Some(needed_write),
+            write_roots: write_roots_override.map(<[PathBuf]>::to_vec),
             deny_read_paths: Some(deny_read_paths_override.to_vec()),
             deny_write_paths: Some(deny_write_paths_override.to_vec()),
         },
-        &offline_proxy_settings,
+        read_roots_override.unwrap_or_default(),
+        Some(&offline_proxy_settings),
+        runtime,
     )?;
     Ok(creds)
 }

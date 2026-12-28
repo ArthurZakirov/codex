@@ -33,7 +33,9 @@ pub fn apply_rollout_item(
     match item {
         RolloutItem::SessionMeta(meta_line) => apply_session_meta_from_item(metadata, meta_line),
         RolloutItem::TurnContext(turn_ctx) => apply_turn_context(metadata, turn_ctx),
-        RolloutItem::EventMsg(event) => apply_event_msg(metadata, event),
+        RolloutItem::EventMsg { event, .. } => {
+            apply_event_msg(metadata, event);
+        }
         RolloutItem::ResponseItem(item) => apply_response_item(metadata, &item.item),
         RolloutItem::InterAgentCommunication(_)
         | RolloutItem::InterAgentCommunicationMetadata { .. } => {}
@@ -54,21 +56,25 @@ pub fn apply_rollout_item(
 pub fn rollout_item_affects_thread_metadata(item: &RolloutItem) -> bool {
     match item {
         RolloutItem::SessionMeta(_) | RolloutItem::TurnContext(_) => true,
-        RolloutItem::EventMsg(
-            EventMsg::TokenCount(_)
-            | EventMsg::UserMessage(_)
-            | EventMsg::ThreadGoalUpdated(_)
-            | EventMsg::ThreadSettingsApplied(_),
-        ) => true,
-        RolloutItem::EventMsg(EventMsg::ItemCompleted(event))
-            if matches!(
-                event.item,
-                TurnItem::UserMessage(_) | TurnItem::FunctionCallOutput(_)
-            ) =>
+        RolloutItem::EventMsg {
+            event:
+                EventMsg::TokenCount(_)
+                | EventMsg::UserMessage(_)
+                | EventMsg::ThreadGoalUpdated(_)
+                | EventMsg::ThreadSettingsApplied(_),
+            ..
+        } => true,
+        RolloutItem::EventMsg {
+            event: EventMsg::ItemCompleted(event),
+            ..
+        } if matches!(
+            event.item,
+            TurnItem::UserMessage(_) | TurnItem::FunctionCallOutput(_)
+        ) =>
         {
             true
         }
-        RolloutItem::EventMsg(_)
+        RolloutItem::EventMsg { .. }
         | RolloutItem::ResponseItem(_)
         | RolloutItem::InterAgentCommunication(_)
         | RolloutItem::InterAgentCommunicationMetadata { .. }
@@ -155,8 +161,8 @@ fn apply_event_msg(metadata: &mut ThreadMetadata, event: &EventMsg) {
             } else if let TurnItem::FunctionCallOutput(output) = &event.item
                 && !metadata_is_guardian_review(metadata)
             {
-                // Delegated turns have no user message, but must still be discoverable.
-                let preview = crate::delegated_output_preview(output);
+                // Delegations and scheduled tasks can start a thread without a user message.
+                let preview = crate::delivered_prompt_preview(output);
                 set_preview_if_empty(metadata, preview);
             }
         }
@@ -254,6 +260,7 @@ mod tests {
     use codex_protocol::protocol::USER_MESSAGE_BEGIN;
     use codex_protocol::protocol::UserMessageEvent;
     use codex_protocol::user_input::UserInput;
+    use std::sync::Arc;
 
     use pretty_assertions::assert_eq;
     use std::path::PathBuf;
@@ -316,6 +323,8 @@ mod tests {
                 thread_id: metadata.id,
                 turn_id: "turn-1".to_string(),
                 item: TurnItem::FunctionCallOutput(codex_protocol::items::FunctionCallOutputItem {
+                    kind: None,
+                    is_steer: false,
                     id: "output-1".to_string(),
                     name: "create_thread".to_string(),
                     namespace: Some("codex_app".to_string()),
@@ -429,7 +438,7 @@ mod tests {
         let item = RolloutItem::EventMsg(EventMsg::UserMessage(UserMessageEvent {
             client_id: None,
             message: String::new(),
-            images: Some(vec!["https://example.com/image.png".to_string()]),
+            images: Some(vec![Arc::from("https://example.com/image.png")]),
             local_images: vec![],
             text_elements: vec![],
             ..Default::default()
@@ -734,7 +743,10 @@ mod tests {
             ThreadSettingsAppliedEvent {
                 thread_id: None,
                 thread_settings: ThreadSettingsSnapshot {
+                    spawn_environment_ids: None,
+                    spawn_service_tier_override: None,
                     disabled_plugin_ids: Vec::new(),
+                    guardian_retention: None,
                     model: "gpt-5.2-codex".to_string(),
                     model_provider_id: "updated-provider".to_string(),
                     service_tier: None,

@@ -1,6 +1,6 @@
 //! Coordinates tool approval, sandbox selection, and retries after sandbox denial.
-//! Guardian approval applies to the reviewed authority; escalating a sandboxed
-//! attempt requires a fresh review of the retry.
+//! Command approval covers the reviewed permissions. Dropping the sandbox
+//! requires a decision on the escalated action.
 use crate::config::NetworkProxySpec;
 use crate::guardian::GuardianReviewContext;
 use crate::network_policy_decision::network_approval_context_from_payload;
@@ -21,9 +21,9 @@ use crate::tools::sandboxing::ToolCtx;
 use crate::tools::sandboxing::ToolError;
 use crate::tools::sandboxing::ToolRuntime;
 use crate::tools::sandboxing::default_exec_approval_requirement;
+use crate::tools::sandboxing::ensure_executor_can_escalate_with_denied_reads;
 use crate::tools::sandboxing::ensure_native_sandbox;
 use crate::tools::sandboxing::sandbox_override_for_first_attempt;
-use crate::tools::sandboxing::unsandboxed_execution_allowed;
 use codex_otel::ToolDecisionSource;
 use codex_protocol::error::CodexErrorDetails;
 use codex_protocol::error::SandboxErr;
@@ -36,7 +36,9 @@ use codex_protocol::protocol::ReviewDecision;
 use codex_sandboxing::SandboxManager;
 use codex_sandboxing::SandboxSelection;
 use codex_sandboxing::SandboxType;
+use codex_sandboxing::SandboxablePreference;
 use codex_sandboxing::policy_transforms::effective_network_sandbox_policy;
+use codex_utils_path_uri::PathConvention;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -68,9 +70,7 @@ impl ToolOrchestrator {
             &tool_ctx.step_context.environments,
             attempt.enforce_managed_network,
             network_approval_spec,
-        )
-        .await
-        {
+        ) {
             Ok(network_approval) => network_approval,
             Err(err) => return (Err(err), None),
         };
@@ -83,25 +83,13 @@ impl ToolOrchestrator {
             tool_name: tool_ctx.tool_name.clone(),
         };
         let attempt_with_network_approval = SandboxAttempt {
-            sandbox_override: attempt.sandbox_override,
-            local_selection: attempt.local_selection,
-            sandbox_requested: attempt.sandbox_requested,
-            permissions: attempt.permissions,
-            exec_server_permissions: attempt.exec_server_permissions,
-            enforce_managed_network: attempt.enforce_managed_network,
-            manager: attempt.manager,
-            sandbox_cwd: attempt.sandbox_cwd,
-            workspace_roots: attempt.workspace_roots,
-            sandbox_exe: attempt.sandbox_exe,
-            use_legacy_landlock: attempt.use_legacy_landlock,
-            windows_sandbox_type: attempt.windows_sandbox_type,
-            windows_sandbox_level: attempt.windows_sandbox_level,
             network_denial_cancellation_token: network_approval
                 .as_ref()
                 .map(ActiveNetworkApproval::cancellation_token),
             network_proxy: network_approval
                 .as_ref()
                 .map(ActiveNetworkApproval::execution_proxy),
+            ..*attempt
         };
         let run_result = tool
             .run(req, &attempt_with_network_approval, &attempt_tool_ctx)
@@ -111,10 +99,9 @@ impl ToolOrchestrator {
             return (run_result, None);
         };
 
-        let deferred = network_approval.into_deferred();
+        let deferred = Some(network_approval.into_deferred());
         if run_result.is_err() {
-            let finalize_result =
-                finish_deferred_network_approval(&tool_ctx.session, deferred).await;
+            let finalize_result = finish_deferred_network_approval(deferred);
             if let Err(err) = finalize_result {
                 return (Err(err), None);
             }
@@ -139,10 +126,14 @@ impl ToolOrchestrator {
         let otel_ci = &tool_ctx.call_id;
         let strict_auto_review = turn_ctx.strict_auto_review_enabled();
         // 1) Approval
-        let mut initial_approval_source = None;
 
         let environment = tool.turn_environment(req);
-        let sandbox_manager = SandboxManager::new();
+        // Keep :slash_tmp restrictions when the executor path convention is unknown.
+        let sandbox_manager = SandboxManager::new().with_executor_path_convention(
+            environment
+                .executor_path_convention()
+                .unwrap_or(PathConvention::Posix),
+        );
         #[cfg(target_os = "macos")]
         let sandbox_manager = sandbox_manager.with_allowed_symlinked_codex_home(
             environment
@@ -169,76 +160,61 @@ impl ToolOrchestrator {
             requirement,
             ExecApprovalRequirement::NeedsHumanApproval { .. }
         );
-        match &requirement {
-            ExecApprovalRequirement::Skip { .. } => {
-                if strict_auto_review {
-                    let action = tool
-                        .approval_action(req, &tool_ctx.call_id)
-                        .map_err(|err| {
-                            ToolError::Rejected(format!("could not prepare approval action: {err}"))
-                        })?;
-                    let approval_ctx = ApprovalContext {
-                        exec_requirement: Some(requirement.clone()),
-                        review_context: GuardianReviewContext::from(&tool_ctx.step_context),
-                        cancellation_token: Some(tool_ctx.cancellation_token.clone()),
-                        call_id: tool_ctx.call_id.clone(),
-                        tool_name: tool_ctx.tool_name.clone(),
-                        strict_auto_review,
-                        approval_reason: None,
-                        retry_reason: None,
-                        network_approval_context: None,
-                    };
-                    let approval = tool_ctx
-                        .session
-                        .request_approval(action, approval_ctx)
-                        .await;
-                    approval.result?;
-                    initial_approval_source = approval.source;
-                } else {
-                    otel.tool_decision(
-                        &tool_ctx.tool_name,
-                        otel_ci,
-                        &ReviewDecision::Approved,
-                        Some(ToolDecisionSource::Config),
-                    );
-                }
+        let approval_context = || ApprovalContext {
+            exec_requirement: Some(requirement.clone()),
+            review_context: GuardianReviewContext::from(&tool_ctx.step_context),
+            cancellation_token: Some(tool_ctx.cancellation_token.clone()),
+            call_id: tool_ctx.call_id.clone(),
+            tool_name: tool_ctx.tool_name.clone(),
+            strict_auto_review,
+            approval_reason: match &requirement {
+                ExecApprovalRequirement::NeedsApproval { reason, .. }
+                | ExecApprovalRequirement::NeedsHumanApproval { reason } => reason.clone(),
+                ExecApprovalRequirement::Skip { .. }
+                | ExecApprovalRequirement::Forbidden { .. } => None,
+            },
+            retry_reason: None,
+            network_approval_context: None,
+        };
+        let request_approval = async |tool: &mut T, action, context| {
+            let approval = tool_ctx
+                .session
+                .request_approval(action, context, tool.command_approval())
+                .await;
+            approval.result.map(|_| approval.source)
+        };
+        let initial_approval_source = match &requirement {
+            ExecApprovalRequirement::Skip { .. } if !strict_auto_review => {
+                otel.tool_decision(
+                    &tool_ctx.tool_name,
+                    otel_ci,
+                    &ReviewDecision::Approved,
+                    Some(ToolDecisionSource::Config),
+                );
+                None
             }
             ExecApprovalRequirement::Forbidden { reason } => {
                 return Err(ToolError::Rejected(reason.clone()));
             }
-            ExecApprovalRequirement::NeedsApproval { reason, .. }
-            | ExecApprovalRequirement::NeedsHumanApproval { reason } => {
+            ExecApprovalRequirement::Skip { .. }
+            | ExecApprovalRequirement::NeedsApproval { .. }
+            | ExecApprovalRequirement::NeedsHumanApproval { .. } => {
                 let action = tool
                     .approval_action(req, &tool_ctx.call_id)
                     .map_err(|err| {
                         ToolError::Rejected(format!("could not prepare approval action: {err}"))
                     })?;
-                let approval_ctx = ApprovalContext {
-                    exec_requirement: Some(requirement.clone()),
-                    review_context: GuardianReviewContext::from(&tool_ctx.step_context),
-                    cancellation_token: Some(tool_ctx.cancellation_token.clone()),
-                    call_id: tool_ctx.call_id.clone(),
-                    tool_name: tool_ctx.tool_name.clone(),
-                    strict_auto_review,
-                    approval_reason: reason.clone(),
-                    retry_reason: None,
-                    network_approval_context: None,
-                };
-                let approval = tool_ctx
-                    .session
-                    .request_approval(action, approval_ctx)
-                    .await;
-                approval.result?;
-                initial_approval_source = approval.source;
+                request_approval(tool, action, approval_context()).await?
             }
-        }
+        };
 
         // 2) First attempt under the selected sandbox.
-        let unsandboxed_allowed = unsandboxed_execution_allowed(&file_system_sandbox_policy);
+        let has_denied_reads = file_system_sandbox_policy
+            .has_denied_read_restrictions_for_convention(environment.executor_path_convention());
         let sandbox_override = sandbox_override_for_first_attempt(
             tool.sandbox_permissions(req),
             &requirement,
-            &file_system_sandbox_policy,
+            has_denied_reads,
             /*already_approved*/ initial_approval_source.is_some(),
         );
         let (escalated_profile, writable_root_metadata) = if sandbox_override
@@ -269,24 +245,8 @@ impl ToolOrchestrator {
         } else {
             (None, false)
         };
-        if (escalated_profile.is_some() || writable_root_metadata)
-            && environment.environment().is_remote()
-        {
-            let info = environment.environment().info().await.map_err(|err| {
-                ToolError::Rejected(format!(
-                    "could not verify exec-server support for escalation with denied reads: {err}"
-                ))
-            })?;
-            if !matches!(info.platform_os.as_deref(), Some("windows" | "macos"))
-                && !info
-                    .capabilities
-                    .linux_approved_root_write_preserves_restrictions
-            {
-                return Err(ToolError::Rejected(
-                    "this exec-server cannot safely escalate with denied reads; upgrade the exec-server and retry"
-                        .to_string(),
-                ));
-            }
+        if escalated_profile.is_some() || writable_root_metadata {
+            ensure_executor_can_escalate_with_denied_reads(environment.environment()).await?;
         }
         let escalated_local_profile = escalated_profile
             .as_ref()
@@ -329,9 +289,9 @@ impl ToolOrchestrator {
                     )
                     .is_enabled()
         } else {
-            turn_ctx.network.is_some()
+            turn_ctx.network_for(permission_profile).is_some()
         };
-        let sandbox_preference = tool.sandbox_preference();
+        let sandbox_preference = SandboxablePreference::Auto;
         let policy_requires_sandbox = sandbox_manager.should_sandbox(
             initial_permissions,
             sandbox_preference,
@@ -438,16 +398,6 @@ impl ToolOrchestrator {
                     );
                     return Err(ToolError::Codex(err));
                 }
-                if !tool.escalate_on_failure() {
-                    otel.sandbox_outcome(
-                        &otel_tn,
-                        otel_ci,
-                        "denied",
-                        initial_duration,
-                        /*escalated_duration*/ None,
-                    );
-                    return Err(ToolError::Codex(err));
-                }
                 // Under `Never` or `OnRequest`, do not retry without sandbox;
                 // surface a concise sandbox denial that preserves the
                 // original output.
@@ -473,7 +423,7 @@ impl ToolOrchestrator {
                         return Err(ToolError::Codex(err));
                     }
                 }
-                if !unsandboxed_allowed && network_approval_context.is_none() {
+                if has_denied_reads && network_approval_context.is_none() {
                     otel.sandbox_outcome(
                         &otel_tn,
                         otel_ci,
@@ -493,101 +443,65 @@ impl ToolOrchestrator {
                         build_denial_reason_from_output(output.as_ref())
                     };
 
-                // Human and policy approvals keep their existing retry scope. A
-                // Guardian verdict only covers the authority of the reviewed action.
-                let retry_preapproved = !human_once
+                let mut action = tool
+                    .approval_action(req, &tool_ctx.call_id)
+                    .map_err(|err| {
+                        ToolError::Rejected(format!("could not prepare approval action: {err}"))
+                    })?;
+                // A patch retries the same edits. A sandboxed command needs a new
+                // decision before we give it broader permissions.
+                let same_scope = matches!(
+                    action,
+                    ApprovalAction::ApplyPatch { .. }
+                        | ApprovalAction::ExecCommand {
+                            sandbox_permissions: SandboxPermissions::RequireEscalated,
+                            ..
+                        }
+                );
+                let retry_attempt = if !has_denied_reads {
+                    // Review and cache the same escalation that the executor will run.
+                    if let ApprovalAction::ExecCommand {
+                        sandbox_permissions,
+                        additional_permissions,
+                        ..
+                    } = &mut action
+                    {
+                        *sandbox_permissions = SandboxPermissions::RequireEscalated;
+                        *additional_permissions = None;
+                    }
+                    SandboxAttempt {
+                        local_selection: SandboxSelection::Explicit(SandboxType::None),
+                        sandbox_requested: false,
+                        sandbox_exe: None,
+                        ..initial_attempt
+                    }
+                } else {
+                    // A network retry must preserve the sandbox enforcing denied reads.
+                    initial_attempt
+                };
+
+                let reuse_approval = same_scope
+                    && !human_once
+                    && !strict_auto_review
+                    && network_approval_context.is_none()
                     && matches!(
                         initial_approval_source,
                         Some(ApprovalResolutionSource::User | ApprovalResolutionSource::Hook)
                     );
-                let bypass_retry_approval = !human_once
-                    && !strict_auto_review
-                    && tool.should_bypass_approval(approval_policy, retry_preapproved)
-                    && network_approval_context.is_none();
-                if !bypass_retry_approval {
-                    let approval_reason = match &requirement {
-                        ExecApprovalRequirement::NeedsApproval { reason, .. }
-                        | ExecApprovalRequirement::NeedsHumanApproval { reason } => reason.clone(),
-                        ExecApprovalRequirement::Skip { .. }
-                        | ExecApprovalRequirement::Forbidden { .. } => None,
-                    };
-                    let mut action =
-                        tool.approval_action(req, &tool_ctx.call_id)
-                            .map_err(|err| {
-                                ToolError::Rejected(format!(
-                                    "could not prepare approval action: {err}"
-                                ))
-                            })?;
-                    if unsandboxed_allowed
-                        && let ApprovalAction::ExecCommand {
-                            sandbox_permissions,
-                            additional_permissions,
-                            ..
-                        } = &mut action
-                    {
-                        // Review and cache the authority of the actual retry, not
-                        // the narrower permissions requested for the first attempt.
-                        *sandbox_permissions = SandboxPermissions::RequireEscalated;
-                        *additional_permissions = None;
-                    }
+                if !reuse_approval {
                     let approval_ctx = ApprovalContext {
-                        exec_requirement: Some(requirement.clone()),
-                        review_context: GuardianReviewContext::from(&tool_ctx.step_context),
-                        cancellation_token: Some(tool_ctx.cancellation_token.clone()),
-                        call_id: tool_ctx.call_id.clone(),
-                        tool_name: tool_ctx.tool_name.clone(),
-                        strict_auto_review,
-                        approval_reason,
                         retry_reason: Some(retry_reason),
-                        network_approval_context: network_approval_context.clone(),
+                        network_approval_context,
+                        ..approval_context()
                     };
 
-                    if human_once && network_approval_context.is_some() {
+                    if human_once && approval_ctx.network_approval_context.is_some() {
                         let mut network_ctx = approval_ctx.clone();
                         network_ctx.exec_requirement = None;
-                        tool_ctx
-                            .session
-                            .request_approval(action.clone(), network_ctx)
-                            .await
-                            .result?;
+                        request_approval(tool, action.clone(), network_ctx).await?;
                     }
-                    tool_ctx
-                        .session
-                        .request_approval(action, approval_ctx)
-                        .await
-                        .result?;
+                    request_approval(tool, action, approval_ctx).await?;
                 }
-
-                let retry_sandbox_requested = !unsandboxed_allowed && policy_requires_sandbox;
-                let local_selection = if retry_sandbox_requested {
-                    platform_selection
-                } else {
-                    SandboxSelection::Explicit(SandboxType::None)
-                };
-                let retry_sandbox_exe = if unsandboxed_allowed {
-                    None
-                } else {
-                    codex_sandbox_exe
-                };
-                let retry_attempt = SandboxAttempt {
-                    sandbox_override,
-                    local_selection,
-                    sandbox_requested: retry_sandbox_requested,
-                    permissions: initial_permissions,
-                    exec_server_permissions: escalated_profile
-                        .as_ref()
-                        .unwrap_or(permission_profile),
-                    enforce_managed_network: managed_network_active,
-                    manager: &sandbox_manager,
-                    sandbox_cwd: &sandbox_policy_cwd,
-                    workspace_roots,
-                    sandbox_exe: retry_sandbox_exe,
-                    use_legacy_landlock: sandbox_config.use_legacy_landlock,
-                    windows_sandbox_type,
-                    windows_sandbox_level: sandbox_config.windows_sandbox_level,
-                    network_denial_cancellation_token: None,
-                    network_proxy: None,
-                };
 
                 // Second attempt.
                 let network_approval_spec = tool.network_approval_spec(req, tool_ctx);

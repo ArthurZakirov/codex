@@ -171,17 +171,30 @@ fn scan_legacy_transcript_preview(
             continue;
         };
         match line.item {
-            RolloutItem::EventMsg(EventMsg::ThreadRolledBack(_)) => return Ok(None),
-            RolloutItem::EventMsg(EventMsg::UserMessage(message)) => {
+            RolloutItem::EventMsg {
+                event: EventMsg::ThreadRolledBack(_),
+                ..
+            } => return Ok(None),
+            RolloutItem::EventMsg {
+                event: EventMsg::UserMessage(message),
+                ..
+            } => {
+                let (text, _) = crate::task_mentions::decode_mention_links(
+                    &message.message,
+                    message.text_elements,
+                );
                 append_transcript_preview_text(
                     &mut lines,
                     TranscriptPreviewSpeaker::User,
-                    &message.message,
+                    &text,
                     cwd,
                     inline_visualization_context,
                 );
             }
-            RolloutItem::EventMsg(EventMsg::AgentMessage(message)) => {
+            RolloutItem::EventMsg {
+                event: EventMsg::AgentMessage(message),
+                ..
+            } => {
                 append_transcript_preview_text(
                     &mut lines,
                     TranscriptPreviewSpeaker::Assistant,
@@ -238,9 +251,15 @@ fn append_transcript_preview_lines<'a>(
                 let text = content
                     .iter()
                     .filter_map(|input| match input {
-                        codex_app_server_protocol::UserInput::Text { text, .. } => {
-                            Some(text.as_str())
-                        }
+                        codex_app_server_protocol::UserInput::Text {
+                            text,
+                            text_elements,
+                        } => Some(if text_elements.is_empty() {
+                            Cow::Borrowed(text.as_str())
+                        } else {
+                            let elements = text_elements.iter().cloned().map(Into::into).collect();
+                            Cow::Owned(crate::task_mentions::decode_mention_links(text, elements).0)
+                        }),
                         _ => None,
                     })
                     .collect::<Vec<_>>()

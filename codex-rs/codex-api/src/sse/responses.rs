@@ -1,3 +1,4 @@
+use super::responses_error::parse_error_event;
 use super::responses_error::parse_failed_response;
 use crate::common::ReasoningRemovalReason;
 use crate::common::ResponseEvent;
@@ -5,13 +6,13 @@ use crate::common::ResponseStream;
 use crate::common::SafetyBuffering;
 use crate::common::SafetyBufferingTreatment;
 use crate::error::ApiError;
-use crate::error::parse_terminal_provider_error;
 use crate::guardian_assessment::parse_guardian_assessment;
 use crate::rate_limits::parse_all_rate_limits;
 use crate::safety_buffering::treatment_from_headers;
 use crate::telemetry::SseTelemetry;
 use codex_client::ByteStream;
 use codex_client::StreamResponse;
+use codex_http_client::CodexHeaderMap;
 use codex_protocol::ResponseUsageMetadata;
 use codex_protocol::error::ResponseIncompleteError;
 use codex_protocol::models::ResponseItem;
@@ -20,6 +21,7 @@ use codex_protocol::protocol::TokenUsage;
 use codex_protocol::protocol::TurnModerationMetadataEvent;
 use eventsource_stream::Eventsource;
 use futures::StreamExt;
+use http::header::TRANSFER_ENCODING;
 use serde::Deserialize;
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -35,8 +37,9 @@ use tracing::trace;
 const X_REASONING_INCLUDED_HEADER: &str = "x-reasoning-included";
 const X_CODEX_TURN_STATE_HEADER: &str = "x-codex-turn-state";
 const OPENAI_MODEL_HEADER: &str = "openai-model";
-const REQUEST_ID_HEADER: &str = "x-request-id";
 const TRUSTED_ACCESS_FOR_CYBER_VERIFICATION: &str = "trusted_access_for_cyber";
+
+const FINAL_CHUNK_TIMEOUT: Duration = Duration::from_millis(100);
 
 pub fn spawn_response_stream(
     stream_response: StreamResponse,
@@ -59,13 +62,15 @@ pub fn spawn_response_stream(
         .headers
         .get(X_REASONING_INCLUDED_HEADER)
         .is_some();
-    let upstream_request_id = stream_response
-        .headers
-        .get(REQUEST_ID_HEADER)
-        .and_then(|value| value.to_str().ok())
+    let upstream_request_id = CodexHeaderMap::from_http(&stream_response.headers)
+        .preferred_request_id()
         .map(str::to_string);
     let safety_buffering_treatment =
         treatment_from_headers(&stream_response.headers).unwrap_or_default();
+    let chunked = stream_response
+        .headers
+        .get(TRANSFER_ENCODING)
+        .is_some_and(|value| value.as_bytes().eq_ignore_ascii_case(b"chunked"));
     if let Some(turn_state) = turn_state.as_ref()
         && let Some(header_value) = stream_response
             .headers
@@ -96,6 +101,7 @@ pub fn spawn_response_stream(
             idle_timeout,
             telemetry,
             safety_buffering_treatment,
+            chunked,
         )
         .await;
     });
@@ -166,6 +172,7 @@ pub struct ResponsesStreamEvent {
     pub(crate) kind: String,
     pub(crate) headers: Option<Value>,
     metadata: Option<Value>,
+    timing_metrics: Option<Value>,
     response: Option<Value>,
     response_id: Option<Value>,
     error: Option<Value>,
@@ -250,6 +257,13 @@ impl ResponsesStreamEvent {
         .collect()
     }
 
+    pub(crate) fn engine_timing(&self) -> Option<crate::ResponseEngineTiming> {
+        if self.kind() != "responsesapi.websocket_timing" {
+            return None;
+        }
+        crate::engine_timing::parse(self.timing_metrics.as_ref()?)
+    }
+
     pub(crate) fn model_verifications(&self) -> Option<Vec<ModelVerification>> {
         if self.kind() != "response.metadata" {
             return None;
@@ -277,17 +291,25 @@ impl ResponsesStreamEvent {
         &self,
         treatment: &SafetyBufferingTreatment,
     ) -> Option<SafetyBuffering> {
-        let value = self.safety_buffering.as_ref().or_else(|| {
-            if self.kind() != "response.metadata" {
-                return None;
-            }
-
+        let value = if let Some(value) = &self.safety_buffering {
+            value
+        } else if self.kind() == "response.metadata" {
             let metadata = self.metadata.as_ref()?;
-            if metadata.get("type").and_then(Value::as_str) != Some("safety_buffering") {
-                return None;
+            match metadata.get("type")?.as_str()? {
+                "safety_buffering" => metadata,
+                "safety_buffering_released" => {
+                    return Some(SafetyBuffering {
+                        use_cases: Vec::new(),
+                        reasons: Vec::new(),
+                        show_buffering_ui: false,
+                        faster_model: None,
+                    });
+                }
+                _ => return None,
             }
-            Some(metadata)
-        })?;
+        } else {
+            return None;
+        };
         let retry_model_present = value.as_object()?.contains_key("retry_model");
         let mut buffering: SafetyBuffering = serde_json::from_value(value.clone()).ok()?;
         buffering.show_buffering_ui = true;
@@ -402,9 +424,7 @@ pub fn process_responses_event(
 ) -> std::result::Result<Option<ResponseEvent>, ResponsesEventError> {
     match event.kind.as_str() {
         "error" => {
-            if let Some(error) =
-                parse_terminal_provider_error(event.error.as_ref(), /*status*/ None)
-            {
+            if let Some(error) = parse_error_event(event.error.as_ref(), event.headers.as_ref()) {
                 return Err(ResponsesEventError::Api(error));
             }
         }
@@ -528,7 +548,9 @@ pub fn process_responses_event(
                             resp.usage_metadata.get_or_insert_default().metadata = Some(metadata);
                         }
                         return Ok(Some(ResponseEvent::Completed {
+                            interrupted,
                             response_id: resp.id,
+                            engine_timing: None,
                             token_usage: resp.usage.map(Into::into),
                             usage_metadata: resp.usage_metadata,
                             reasoning_removals,
@@ -602,19 +624,20 @@ pub async fn process_sse(
         idle_timeout,
         telemetry,
         SafetyBufferingTreatment::default(),
+        /*chunked*/ false,
     )
     .await;
 }
 
 async fn process_sse_with_treatment(
-    stream: ByteStream,
+    mut body: ByteStream,
     tx_event: mpsc::Sender<Result<ResponseEvent, ApiError>>,
     idle_timeout: Duration,
     telemetry: Option<Arc<dyn SseTelemetry>>,
     safety_buffering_treatment: SafetyBufferingTreatment,
+    chunked: bool,
 ) {
-    let mut stream = stream.eventsource();
-    let mut response_error: Option<ApiError> = None;
+    let mut stream = (&mut body).eventsource();
     let mut last_server_model: Option<String> = None;
 
     loop {
@@ -641,9 +664,7 @@ async fn process_sse_with_treatment(
                 return;
             }
             Ok(None) => {
-                let error = response_error.unwrap_or(ApiError::Stream(
-                    "stream closed before response.completed".into(),
-                ));
+                let error = ApiError::Stream("stream closed before response.completed".into());
                 let _ = tx_event.send(Err(error)).await;
                 return;
             }
@@ -698,31 +719,40 @@ async fn process_sse_with_treatment(
                     return;
                 }
                 if is_completed {
-                    return;
+                    break;
                 }
             }
             Ok(None) => {}
             Err(error) => {
-                let error = error.into_api_error();
-                if matches!(
-                    error,
-                    ApiError::FlexUnavailable
-                        | ApiError::ContextWindowExceeded
-                        | ApiError::InvalidRequest { .. }
-                        | ApiError::SessionBudgetExceeded
-                        | ApiError::InferenceHookDenied { .. }
-                        | ApiError::AccessProgramNotEnabled { .. }
-                        | ApiError::ContentPolicyViolation { .. }
-                        | ApiError::ResponseIncomplete(_)
-                ) {
-                    let _ = tx_event.send(Err(error)).await;
-                    return;
-                }
-                response_error = Some(error);
+                let _ = tx_event.send(Err(error.into_api_error())).await;
+                return;
             }
         };
     }
+
+    drop(tx_event);
+    drop(stream);
+    if chunked {
+        // The event channel is closed. Let HTTP/1.1 consume a late terminator
+        // and return the socket to the pool. The parser may already have buffered
+        // bytes after completion. Only count additional body chunks here, stopping
+        // at the first chunk that takes us past the size of a [DONE] marker.
+        let _ = timeout(FINAL_CHUNK_TIMEOUT, async {
+            let mut remaining = b"data: [DONE]\r\n\r\n".len();
+            while let Some(Ok(chunk)) = body.next().await {
+                if chunk.is_empty() || chunk.len() > remaining {
+                    break;
+                }
+                remaining -= chunk.len();
+            }
+        })
+        .await;
+    }
 }
+
+#[cfg(test)]
+#[path = "responses_body_tests.rs"]
+mod body_tests;
 
 #[cfg(test)]
 #[path = "responses_error_tests.rs"]
@@ -905,13 +935,16 @@ mod tests {
 
         match &events[2] {
             Ok(ResponseEvent::Completed {
+                interrupted: false,
                 response_id,
+                engine_timing,
                 token_usage,
                 usage_metadata,
                 reasoning_removals: _,
                 end_turn,
             }) => {
                 assert_eq!(response_id, "resp1");
+                assert!(engine_timing.is_none());
                 assert!(token_usage.is_none());
                 assert!(usage_metadata.is_none());
                 assert!(end_turn.is_none());
@@ -1104,13 +1137,16 @@ mod tests {
         assert_eq!(events.len(), 1);
         match &events[0] {
             Ok(ResponseEvent::Completed {
+                interrupted: false,
                 response_id,
+                engine_timing,
                 token_usage,
                 usage_metadata,
                 reasoning_removals: _,
                 end_turn,
             }) => {
                 assert_eq!(response_id, "resp1");
+                assert!(engine_timing.is_none());
                 assert!(token_usage.is_none());
                 assert!(usage_metadata.is_none());
                 assert!(end_turn.is_none());
@@ -1248,6 +1284,60 @@ mod tests {
         assert_eq!(events.len(), 1);
 
         assert_matches!(events[0], Err(ApiError::QuotaExceeded));
+    }
+
+    #[tokio::test]
+    async fn statusless_policy_error_events_are_terminal() {
+        for code in ["bio_policy", "cyber_policy"] {
+            let event = json!({
+                "type": "error",
+                "sequence_number": 0,
+                "error": {
+                    "type": "invalid_request_error",
+                    "code": code,
+                    "message": "policy rejection",
+                },
+            });
+            let sse = format!("event: error\ndata: {event}\n\n");
+            let events = collect_events(&[sse.as_bytes()]).await;
+            match (code, events.as_slice()) {
+                ("bio_policy", [Err(ApiError::BioPolicy { message })])
+                | ("cyber_policy", [Err(ApiError::CyberPolicy { message })]) => {
+                    assert_eq!(message, "policy rejection");
+                }
+                other => panic!("unexpected policy error event: {other:?}"),
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn statusless_policy_errors_exit_before_sse_idle_timeout() {
+        for code in ["bio_policy", "cyber_policy"] {
+            let event = json!({
+                "type": "error",
+                "error": { "code": code, "message": "policy rejection" },
+            });
+            let sse = format!("event: error\ndata: {event}\n\n");
+            let stream = stream::iter([Ok(Bytes::from(sse))]).chain(stream::pending());
+            let (tx, mut rx) = mpsc::channel(1);
+            let started = tokio::time::Instant::now();
+            tokio::spawn(process_sse(
+                Box::pin(stream),
+                tx,
+                idle_timeout(),
+                /*telemetry*/ None,
+            ));
+
+            let result = rx.recv().await.expect("expected a policy error");
+            match (code, result) {
+                ("bio_policy", Err(ApiError::BioPolicy { message }))
+                | ("cyber_policy", Err(ApiError::CyberPolicy { message })) => {
+                    assert_eq!(message, "policy rejection");
+                }
+                other => panic!("unexpected policy error: {other:?}"),
+            }
+            assert_eq!(started.elapsed(), Duration::ZERO);
+        }
     }
 
     #[tokio::test]
@@ -1606,7 +1696,7 @@ mod tests {
     #[tokio::test]
     async fn spawn_response_stream_emits_header_events() {
         let mut headers = HeaderMap::new();
-        headers.insert(REQUEST_ID_HEADER, HeaderValue::from_static("req-1"));
+        headers.insert("x-request-id", HeaderValue::from_static("req-1"));
         headers.insert(
             OPENAI_MODEL_HEADER,
             HeaderValue::from_static(CYBER_RESTRICTED_MODEL_FOR_TESTS),
@@ -1701,7 +1791,9 @@ mod tests {
         assert_matches!(
             &events[1],
             ResponseEvent::Completed {
+                interrupted: false,
                 response_id,
+                engine_timing: None,
                 token_usage: None,
                 usage_metadata: None,
                 reasoning_removals: None,
@@ -1743,7 +1835,9 @@ mod tests {
         assert_matches!(
             &events[2],
             ResponseEvent::Completed {
+                interrupted: false,
                 response_id,
+                engine_timing: None,
                 token_usage: None,
                 usage_metadata: None,
                 reasoning_removals: None,
@@ -1780,7 +1874,9 @@ mod tests {
         assert_matches!(
             &events[1],
             ResponseEvent::Completed {
+                interrupted: false,
                 response_id,
+                engine_timing: None,
                 token_usage: None,
                 usage_metadata: None,
                 reasoning_removals: None,
@@ -1817,7 +1913,9 @@ mod tests {
         assert_matches!(
             &events[1],
             ResponseEvent::Completed {
+                interrupted: false,
                 response_id,
+                engine_timing: None,
                 token_usage: None,
                 usage_metadata: None,
                 reasoning_removals: None,

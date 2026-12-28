@@ -28,6 +28,7 @@ fn agent_message_notification(turn_id: &str, text: &str) -> ServerNotification {
         "thread-1".to_string(),
         turn_id.to_string(),
         ThreadItemPayload::AgentMessage {
+            file_environment: None,
             moderation: None,
             id: "message-1".to_string(),
             text: text.to_string(),
@@ -46,6 +47,7 @@ fn turn_completed_notification(turn_id: &str, status: TurnStatus) -> ServerNotif
         thread_id: "thread-1".to_string(),
         turn: Turn {
             id: turn_id.to_string(),
+            client_turn_id: None,
             root_turn_id: None,
             items: Vec::new(),
             items_view: Default::default(),
@@ -128,10 +130,9 @@ async fn managed_workspace_default_respects_read_only_availability() -> color_ey
             /*strict_config*/ false,
             Default::default(),
             codex_feedback::CodexFeedback::new(),
-            /*log_db*/ None,
-            /*state_db*/ None,
             Arc::new(EnvironmentManager::default_for_tests()),
             Default::default(),
+            &mut codex_app_server_client::EmbeddedStorage::default(),
         )
         .await?;
         let mut app_server = AppServerClient::InProcess(client);

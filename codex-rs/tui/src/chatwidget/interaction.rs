@@ -6,11 +6,13 @@ use crate::activation_key_guard::ActivationKeySuppression;
 use crate::bottom_pane::BottomPaneView;
 use crate::clipboard_copy::CopyStatus;
 use crate::clipboard_copy::worker::CopyResult;
+use crate::clipboard_paste::PasteImageError;
 
 /// An input action the app must finish before processing the next key.
 #[derive(Debug)]
 pub(crate) enum KeyEventAction {
     None,
+    DotSubmitted,
     CopyLastResponse(Arc<str>),
     PasteImage {
         text_fallback: Option<KeyCode>,
@@ -78,8 +80,12 @@ impl ChatWidget {
         self.bottom_pane.prepare_composer_mouse(event)
     }
 
-    pub(crate) fn agents_navigation_key_available(&self) -> bool {
-        self.bottom_pane.agents_navigation_key_available()
+    pub(crate) fn agents_navigation_key_available(&self, key: KeyEvent) -> bool {
+        self.bottom_pane.agents_navigation_key_available(key)
+    }
+
+    pub(crate) fn cancel_vim_count(&mut self) {
+        self.bottom_pane.cancel_vim_count();
     }
 
     pub(crate) fn keymap_contexts(&self) -> crate::keymap::KeymapContextSet {
@@ -93,6 +99,13 @@ impl ChatWidget {
             }
         }
         contexts
+    }
+
+    pub(crate) fn set_key_chord_pending(&mut self, pending: bool) {
+        self.bottom_pane.key_chord_pending = pending;
+        if pending && !self.has_active_modal() {
+            self.bottom_pane.record_composer_activity_at(Instant::now());
+        }
     }
 
     pub(crate) fn take_key_chord_reset(&mut self) -> bool {
@@ -112,7 +125,28 @@ impl ChatWidget {
     /// Held keys belong to the terminal input stream across conversation switches.
     pub(crate) fn inherit_view_transition_key_guard(&mut self, previous: &mut Self) {
         if let Some(guard) = previous.bottom_pane.view_transition_key_guard.take() {
-            self.bottom_pane.view_transition_key_guard = Some(guard);
+            self.set_view_transition_key_guard(guard);
+        }
+    }
+
+    pub(crate) fn set_view_transition_key_guard(
+        &mut self,
+        guard: crate::activation_key_guard::ActivationKeyGuard,
+    ) {
+        self.bottom_pane.view_transition_key_guard = Some(guard);
+    }
+
+    pub(crate) fn resume_task_input(&mut self) {
+        if let Some(guard) = &mut self.bottom_pane.view_transition_key_guard {
+            guard.resume_task_input(Instant::now());
+        }
+    }
+
+    pub(crate) fn protect_modal_from_held_activation_key(&mut self, now: Instant) {
+        if !self.bottom_pane.reports_key_releases()
+            && let Some(guard) = &mut self.bottom_pane.view_transition_key_guard
+        {
+            guard.extend_for_protected_view(now);
         }
     }
 
@@ -163,6 +197,33 @@ impl ChatWidget {
         .then_some((cycle, environment))
     }
 
+    pub(crate) fn interrupts_acknowledged_steer(&self, key: KeyEvent) -> bool {
+        self.turn_lifecycle.steer_hint == SteerHint::Acknowledged
+            && self.bottom_pane.should_interrupt_running_task(key)
+    }
+
+    fn ignore_late_interrupt(
+        &mut self,
+        key_event: KeyEvent,
+        activation_key: Option<KeyBinding>,
+    ) -> bool {
+        if !self.interrupts_acknowledged_steer(key_event) {
+            return false;
+        }
+        self.turn_lifecycle.steer_hint = SteerHint::Hidden;
+        let key = activation_key.unwrap_or_else(|| KeyBinding::from_event(key_event));
+        self.suppress_current_view_key_until_release(
+            key,
+            Instant::now(),
+            ActivationKeySuppression::ReportedRepeats,
+        );
+        self.bottom_pane.show_footer_flash(
+            "Message received. Ignored one interrupt.".dim().into(),
+            Duration::from_secs(3),
+        );
+        true
+    }
+
     pub(crate) fn handle_key_event_with_activation_key(
         &mut self,
         key_event: KeyEvent,
@@ -172,6 +233,10 @@ impl ChatWidget {
             && !key_hint::plain(KeyCode::Enter).is_press(key_event)
         {
             self.cancel_pending_voice_submit();
+        }
+        if self.cloud_connection_pending() && !self.bottom_pane.has_active_view() {
+            let mode = crate::bottom_pane::RestrictedInputMode::DraftHandoff;
+            return self.handle_restricted_key(key_event, mode);
         }
         if self.handle_quick_dial_menu(key_event) {
             return KeyEventAction::None;
@@ -246,6 +311,9 @@ impl ChatWidget {
             && self.pending_image_submission.is_some()
         {
             if self.is_cancellable_work_active() {
+                if self.ignore_late_interrupt(key_event, activation_key) {
+                    return KeyEventAction::None;
+                }
                 self.requeue_image_submission();
                 self.input_queue.recovered_queue = true;
                 if self.submit_op(AppCommand::interrupt()) {
@@ -280,6 +348,14 @@ impl ChatWidget {
                 kind: KeyEventKind::Press,
                 ..
             } if modifiers.contains(KeyModifiers::CONTROL) && c.eq_ignore_ascii_case(&'c') => {
+                if self.active_view_is(crate::bottom_pane::ARCHIVE_CONFIRMATION_VIEW_ID) {
+                    self.set_view_transition_key_guard(
+                        crate::activation_key_guard::ActivationKeyGuard::for_task_action(
+                            KeyBinding::from_event(key_event),
+                            Instant::now(),
+                        ),
+                    );
+                }
                 self.on_ctrl_c();
                 return KeyEventAction::None;
             }
@@ -310,6 +386,9 @@ impl ChatWidget {
             && (self.has_queued_follow_up_messages() || self.pending_image_submission.is_some())
             && self.bottom_pane.no_modal_or_popup_active()
         {
+            if self.block_recovered_recall() {
+                return KeyEventAction::None;
+            }
             if let Some(composer) = self.pop_latest_queued_composer_state() {
                 self.restore_composer_state(composer);
                 self.refresh_startup_recovery();
@@ -323,7 +402,8 @@ impl ChatWidget {
 
         const REVIEW_STEER_UNAVAILABLE_MESSAGE: &str = "Steer messages aren't supported during /review. Press Ctrl+C now to cancel the review.";
 
-        if self.chat_keymap.interrupt_turn.is_pressed(key_event)
+        let interrupt = self.chat_keymap.interrupt_turn.is_pressed(key_event);
+        if interrupt
             && self.review.is_review_mode
             && (!self.input_queue.pending_steers.is_empty()
                 || !self.input_queue.rejected_steers_queue.is_empty())
@@ -335,13 +415,23 @@ impl ChatWidget {
             return KeyEventAction::None;
         }
 
-        if self.chat_keymap.interrupt_turn.is_pressed(key_event)
-            && !self.input_queue.pending_steers.is_empty()
+        let pending = &self.input_queue.pending_steers;
+        let retry_queued = interrupt
+            && self
+                .input_queue
+                .queued_user_messages
+                .iter()
+                .filter_map(QueuedUserMessage::steer_turn_id)
+                .any(|turn| Some(turn) == self.last_turn_id());
+        if interrupt
+            && (!pending.is_empty() || retry_queued)
             && self.bottom_pane.is_task_running()
             && self.bottom_pane.no_modal_or_popup_active()
             && !self.should_handle_vim_insert_escape(key_event)
         {
-            self.input_queue.submit_pending_steers_after_interrupt = true;
+            // Esc still stops the turn when the only steer is waiting for a receipt.
+            self.input_queue.submit_pending_steers_after_interrupt =
+                retry_queued || pending.iter().any(|steer| !steer.needs_confirmation);
             if self.submit_op(AppCommand::interrupt()) {
                 self.pause_active_goal_for_interrupt();
             } else {
@@ -377,6 +467,9 @@ impl ChatWidget {
                 {
                     return KeyEventAction::None;
                 }
+                if self.ignore_late_interrupt(key_event, activation_key) {
+                    return KeyEventAction::None;
+                }
                 let should_pause_active_goal =
                     self.bottom_pane.should_interrupt_running_task(key_event);
                 let input_result = self
@@ -393,31 +486,69 @@ impl ChatWidget {
                 if should_pause_active_goal {
                     self.pause_active_goal_for_interrupt();
                 }
+                // The room owns the result of submission, including commands and errors.
+                let dot_submitted =
+                    self.dot_room.is_some() && !matches!(input_result, InputResult::None);
                 self.handle_composer_input_result(input_result, had_modal_or_popup);
+                if dot_submitted {
+                    return KeyEventAction::DotSubmitted;
+                }
             }
         }
         KeyEventAction::None
     }
 
-    /// Attach a local image, deferring model validation while the draft awaits its destination.
-    ///
-    /// Ordinary paste still checks the active model. Handoff only retains the attachment locally;
-    /// submission validates the destination model and backend before admission.
-    pub(crate) fn attach_image(&mut self, path: PathBuf, context: ClipboardPasteContext) {
-        if context == ClipboardPasteContext::Composer && !self.current_model_supports_images() {
-            self.add_to_history(history_cell::new_warning_event(
-                self.image_inputs_not_supported_message(),
-            ));
-            self.request_redraw();
-            return;
+    pub(super) fn can_attach_clipboard_image(&mut self, context: ClipboardPasteContext) -> bool {
+        if self.dot_room.is_some() {
+            return true;
         }
-        tracing::info!("attach_image path={path:?}");
+        if context == ClipboardPasteContext::DraftHandoff || self.current_model_supports_images() {
+            return true;
+        }
+        self.add_to_history(history_cell::new_warning_event(
+            self.image_inputs_not_supported_message(),
+        ));
+        self.request_redraw();
+        false
+    }
+
+    /// Attach a clipboard paste, deferring model validation while the draft awaits its destination.
+    ///
+    /// Ordinary paste still checks the active model. Handoff retains the attachments locally and
+    /// submission validates the destination model and backend before admission.
+    pub(super) fn attach_clipboard_images(
+        &mut self,
+        images: impl IntoIterator<Item = image::DynamicImage>,
+        context: ClipboardPasteContext,
+    ) -> Result<(), PasteImageError> {
+        if !self.can_attach_clipboard_image(context) {
+            return Ok(());
+        }
+        let mut files = Vec::new();
+        crate::clipboard_paste::stage_images(images, |path| {
+            files.push(path);
+            Ok(())
+        })?;
+        let paths = self.app_event_tx.pasted_images.register_clipboard(files);
+        self.attach_images(paths, context);
+        Ok(())
+    }
+
+    pub(crate) fn attach_images(
+        &mut self,
+        paths: impl IntoIterator<Item = PathBuf>,
+        context: ClipboardPasteContext,
+    ) {
         if context == ClipboardPasteContext::DraftHandoff && !self.has_active_view() {
             self.bottom_pane.settle_before_handoff_image();
         }
-        self.bottom_pane.attach_image(path);
+        self.bottom_pane.attach_images(paths);
         self.refresh_startup_recovery();
         self.request_redraw();
+    }
+
+    pub(crate) fn composer_text_revision(&self) -> u64 {
+        self.bottom_pane.composer_text_revision()
     }
 
     pub(crate) fn composer_text_with_pending(&self) -> String {
@@ -462,6 +593,10 @@ impl ChatWidget {
         self.request_redraw();
     }
 
+    pub(crate) fn take_active_view(&mut self, view_id: &str) -> Option<Box<dyn BottomPaneView>> {
+        self.bottom_pane.take_active_view(view_id)
+    }
+
     pub(crate) fn replace_bottom_pane_view_if_present(
         &mut self,
         view_id: &'static str,
@@ -491,12 +626,28 @@ impl ChatWidget {
         self.bottom_pane.shortcut_overlay_visible()
     }
 
-    pub(crate) fn handle_shortcut_view_key(&mut self, key: KeyEvent) -> bool {
-        self.bottom_pane.handle_shortcut_view_key(key)
+    pub(crate) fn shortcut_guide_is_keyboard(&self) -> bool {
+        self.bottom_pane.shortcut_guide_is_keyboard()
+    }
+
+    pub(crate) fn handle_shortcut_guide_event(
+        &mut self,
+        event: &crate::tui::TuiEvent,
+        guide_owns_input: bool,
+    ) -> bool {
+        self.bottom_pane
+            .handle_shortcut_guide_event(event, guide_owns_input)
     }
 
     pub(crate) fn no_modal_or_popup_active(&self) -> bool {
         self.bottom_pane.no_modal_or_popup_active()
+    }
+
+    pub(crate) fn complete_deferred_mention(&mut self) {
+        if !self.is_read_only_view() {
+            self.bottom_pane.complete_deferred_mention();
+            self.request_redraw();
+        }
     }
 
     pub(crate) fn completion_can_yield_focus(&self) -> bool {
@@ -545,14 +696,7 @@ impl ChatWidget {
     }
 
     pub(crate) fn show_copy_result(&mut self, label: &str, result: CopyResult) {
-        if let Ok(CopyStatus::Pending(id)) = result {
-            self.pending_clipboard = Some(PendingCopy::Message(id, label.into()));
-        }
-        match result {
-            Ok(status) => self.add_info_message(status.message(label), /*hint*/ None),
-            Err(error) => self.add_error_message(format!("Copy failed: {error}")),
-        }
-        self.request_redraw();
+        self.report_copy_result(label, &result, /*feedback*/ None);
     }
 
     #[cfg(test)]
@@ -634,6 +778,9 @@ impl ChatWidget {
         {
             return;
         }
+        if self.cloud_submission_freezes_composer() {
+            return;
+        }
         if !self.startup_submission_has_protected_input() {
             self.cancel_startup_submission();
         }
@@ -645,10 +792,23 @@ impl ChatWidget {
         self.bottom_pane.is_in_paste_burst()
     }
 
-    // Returns true if caller should skip rendering this frame (a future frame is scheduled).
+    pub(crate) fn flush_pending_composer_input(&mut self) {
+        self.bottom_pane.flush_pending_composer_input();
+    }
+
+    // True defers the regular draw and schedules another tick. A preview may still paint.
     pub(crate) fn handle_paste_burst_tick(&mut self, frame_requester: FrameRequester) -> bool {
         let flushed = self.bottom_pane.flush_paste_burst_if_due();
         self.finish_paste_burst_tick(frame_requester, flushed)
+    }
+
+    pub(crate) fn prepare_typing_preview(&mut self) -> bool {
+        self.external_editor_state == ExternalEditorState::Closed
+            && self.bottom_pane.prepare_typing_preview()
+    }
+
+    pub(crate) fn finish_typing_preview(&mut self) {
+        self.bottom_pane.finish_typing_preview();
     }
 
     pub(crate) fn handle_handoff_paste_tick(&mut self, frame_requester: FrameRequester) -> bool {
@@ -659,12 +819,9 @@ impl ChatWidget {
     fn finish_paste_burst_tick(&mut self, frame_requester: FrameRequester, flushed: bool) -> bool {
         if flushed {
             self.refresh_startup_recovery();
-            // A paste just flushed; request an immediate redraw and skip this frame.
-            self.request_redraw();
-            true
-        } else if self.is_in_paste_burst() {
-            // While capturing a burst, schedule a follow-up tick and skip this frame
-            // to avoid redundant renders between ticks.
+        }
+        // Keep the classification timer running even when this draw can preview a single key.
+        if self.is_in_paste_burst() {
             frame_requester.schedule_frame_in(
                 crate::bottom_pane::ChatComposer::recommended_paste_flush_delay(),
             );

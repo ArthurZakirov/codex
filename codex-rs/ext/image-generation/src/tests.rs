@@ -5,6 +5,7 @@ use codex_api::ImageGenerationRequest;
 use codex_api::ImageQuality;
 use codex_exec_server::FileSystemEnvironmentAccessor;
 use codex_exec_server::LOCAL_FS;
+use codex_extension_api::ConversationHistory;
 use codex_extension_api::ToolOutput;
 use codex_extension_api::ToolPayload;
 use codex_extension_api::ToolSpec;
@@ -28,6 +29,7 @@ use codex_utils_path_uri::PathUri;
 use pretty_assertions::assert_eq;
 use sha2::Digest;
 use sha2::Sha256;
+use std::sync::Arc;
 
 use super::GeneratedImageOutput;
 use super::ImageRequest;
@@ -42,6 +44,10 @@ use crate::artifact::image_generation_artifact_path;
 use crate::artifact::image_generation_output_hint;
 
 const RESULT: &str = "cG5n";
+
+fn unread_history() -> ConversationHistory {
+    ConversationHistory::new_deferred(|| panic!("this request should not read history"))
+}
 
 #[test]
 fn test_usage_limit_failure_without_an_exhausted_window_reset() {
@@ -89,7 +95,7 @@ async fn referenced_files_record_the_exact_bytes_read_for_each_request() {
         gif: None,
         prompt: "combine the references".to_string(),
         transparent_background: false,
-        referenced_image_paths: Some(vec![second.clone(), first.clone()]),
+        referenced_image_paths: Some(vec![second.clone().into(), first.clone().into()]),
         num_last_images_to_include: None,
     };
     let png = |color| {
@@ -115,10 +121,10 @@ async fn referenced_files_record_the_exact_bytes_read_for_each_request() {
                 images: inputs
                     .iter()
                     .map(|(_, bytes)| ImageReference::Inline {
-                        image_url: format!(
+                        image_url: Arc::from(format!(
                             "data:image/png;base64,{}",
                             base64::engine::general_purpose::STANDARD.encode(bytes)
-                        ),
+                        )),
                     })
                     .collect(),
                 prompt: args.prompt.clone(),
@@ -131,13 +137,13 @@ async fn referenced_files_record_the_exact_bytes_read_for_each_request() {
             input_images: inputs
                 .iter()
                 .map(|(path, bytes)| ImageGenerationInputImage {
-                    path: (*path).clone(),
+                    path: (*path).clone().into(),
                     sha256: format!("{:x}", Sha256::digest(bytes)),
                 })
                 .collect(),
         };
         assert_eq!(
-            request_for_call_args(&args, &[], std::slice::from_ref(&environment))
+            request_for_call_args(&args, unread_history(), std::slice::from_ref(&environment))
                 .await
                 .expect("edit request"),
             expected
@@ -159,11 +165,11 @@ async fn unreadable_or_invalid_reference_does_not_build_an_edit_request() {
             gif: None,
             prompt: "edit the reference".to_string(),
             transparent_background: false,
-            referenced_image_paths: Some(vec![path]),
+            referenced_image_paths: Some(vec![path.into()]),
             num_last_images_to_include: None,
         };
         assert!(
-            request_for_call_args(&args, &[], std::slice::from_ref(&environment))
+            request_for_call_args(&args, unread_history(), std::slice::from_ref(&environment))
                 .await
                 .is_err()
         );
@@ -190,7 +196,9 @@ fn artifact_path_sanitizes_session_and_call_ids() {
 
 #[test]
 fn uses_reserved_image_gen_namespace() {
-    let ToolSpec::Namespace(spec) = imagegen_tool_spec(/*gif_enabled*/ false) else {
+    let ToolSpec::Namespace(spec) = imagegen_tool_spec(
+        /*gif_enabled*/ false, /*per_environment_context*/ false,
+    ) else {
         panic!("imagegen should advertise a namespace tool");
     };
     assert_eq!(spec.name, IMAGE_GEN_NAMESPACE);
@@ -202,18 +210,25 @@ fn uses_reserved_image_gen_namespace() {
 
 #[test]
 fn imagegen_code_mode_declaration_describes_generated_image_result() {
-    let spec = imagegen_tool_spec(/*gif_enabled*/ false);
+    let spec = imagegen_tool_spec(
+        /*gif_enabled*/ false, /*per_environment_context*/ true,
+    );
     let definitions = codex_tools::collect_code_mode_tool_definitions(
         [&spec],
-        /*code_mode_input_schema_max_bytes*/ None,
+        Default::default(),
+        Default::default(),
     );
     let [definition] = definitions.as_slice() else {
         panic!("imagegen should produce one code-mode declaration");
     };
-    let (_, return_type) = definition
+    let (input, return_type) = definition
         .description
         .rsplit_once("): Promise<")
         .expect("imagegen declaration should return a promise");
+    assert!(
+        input.contains("environment_id?: string") && input.contains("path: string"),
+        "{input}"
+    );
     assert_eq!(
         return_type,
         "{ image_url: string; output_hint?: string; }>; };\n```"
@@ -222,7 +237,9 @@ fn imagegen_code_mode_declaration_describes_generated_image_result() {
 
 #[test]
 fn imagegen_output_schema_does_not_change_direct_api_serialization() {
-    let spec = imagegen_tool_spec(/*gif_enabled*/ false);
+    let spec = imagegen_tool_spec(
+        /*gif_enabled*/ false, /*per_environment_context*/ false,
+    );
     let mut without_output_schema = spec.clone();
     let ToolSpec::Namespace(namespace) = &mut without_output_schema else {
         panic!("imagegen should advertise a namespace tool");
@@ -249,7 +266,7 @@ async fn omitted_references_generate_with_fixed_defaults() {
                 referenced_image_paths: None,
                 num_last_images_to_include: None,
             },
-            &[],
+            unread_history(),
             &[],
         )
         .await
@@ -328,7 +345,7 @@ async fn recent_image_fallback_selects_newest_images_in_chronological_order() {
             id: Some(ResponseItemId::with_suffix("ig", "generated-call")),
             status: "completed".to_string(),
             revised_prompt: None,
-            result: "generated".to_string(),
+            result: Arc::from("generated"),
             internal_chat_message_metadata_passthrough: None,
         },
         ResponseItem::FunctionCallOutput {
@@ -350,7 +367,7 @@ async fn recent_image_fallback_selects_newest_images_in_chronological_order() {
                 referenced_image_paths: None,
                 num_last_images_to_include: Some(5),
             },
-            &history,
+            ConversationHistory::new(history),
             &[],
         )
         .await
@@ -375,7 +392,7 @@ async fn recent_image_fallback_passes_file_backed_image_to_edit_request() {
             referenced_image_paths: None,
             num_last_images_to_include: Some(1),
         },
-        &[ResponseItem::Message {
+        ConversationHistory::new(vec![ResponseItem::Message {
             status: None,
             encrypted_content: None,
             id: None,
@@ -391,7 +408,7 @@ async fn recent_image_fallback_passes_file_backed_image_to_edit_request() {
             ],
             phase: None,
             internal_chat_message_metadata_passthrough: None,
-        }],
+        }]),
         &[],
     )
     .await
@@ -428,7 +445,7 @@ async fn recent_image_fallback_passes_file_backed_tool_output_to_edit_request() 
             referenced_image_paths: None,
             num_last_images_to_include: Some(1),
         },
-        &[
+        ConversationHistory::new(vec![
             ResponseItem::FunctionCallOutput {
                 id: None,
                 call_id: Some("older-inline-output".to_string()),
@@ -451,7 +468,7 @@ async fn recent_image_fallback_passes_file_backed_tool_output_to_edit_request() 
                 ]),
                 internal_chat_message_metadata_passthrough: None,
             },
-        ],
+        ]),
         &[],
     )
     .await
@@ -485,13 +502,11 @@ async fn conflicting_image_selectors_return_tool_error() {
             prompt: "change the lighting".to_string(),
             transparent_background: false,
             referenced_image_paths: Some(vec![
-                "/tmp/image.png"
-                    .try_into()
-                    .expect("test path should be absolute"),
+                codex_utils_path_uri::LegacyAppPathString::from_string("/tmp/image.png"),
             ]),
             num_last_images_to_include: Some(1),
         },
-        &[],
+        unread_history(),
         &[],
     )
     .await
@@ -503,29 +518,13 @@ async fn conflicting_image_selectors_return_tool_error() {
     );
 }
 
-#[tokio::test]
-async fn too_many_referenced_image_paths_return_tool_error() {
-    let error = request_for_call_args(
-        &ImagegenArgs {
-            gif: None,
-            prompt: "change the lighting".to_string(),
-            transparent_background: false,
-            referenced_image_paths: Some(
-                (0..6)
-                    .map(|index| {
-                        format!("/tmp/image-{index}.png")
-                            .try_into()
-                            .expect("test path should be absolute")
-                    })
-                    .collect(),
-            ),
-            num_last_images_to_include: None,
-        },
-        &[],
-        &[],
-    )
-    .await
-    .expect_err("too many paths should fail before reading files");
+#[test]
+fn too_many_referenced_image_paths_return_tool_error() {
+    let image = serde_json::json!({ "environment_id": "remote", "path": std::env::temp_dir().join("image.png") });
+    let arguments =
+        serde_json::json!({"prompt": "combine", "referenced_image_paths": vec![image; 6]});
+    let error = ImagegenArgs::<super::QualifiedImagePath>::parse(&arguments.to_string())
+        .expect_err("too many paths should fail before resolving environments");
 
     assert_eq!(
         error.to_string(),
@@ -543,7 +542,7 @@ async fn recent_image_fallback_requires_requested_count() {
             referenced_image_paths: None,
             num_last_images_to_include: Some(2),
         },
-        &[ResponseItem::Message {
+        ConversationHistory::new(vec![ResponseItem::Message {
             status: None,
             encrypted_content: None,
             id: None,
@@ -551,7 +550,7 @@ async fn recent_image_fallback_requires_requested_count() {
             content: vec![input_image("only-image")],
             phase: None,
             internal_chat_message_metadata_passthrough: None,
-        }],
+        }]),
         &[],
     )
     .await
@@ -568,7 +567,7 @@ fn generated_output_returns_image_input_and_output_hint() {
     let output_hint =
         image_generation_output_hint("/tmp", "/tmp/call-1.png").expect("hint should fit");
     let output = GeneratedImageOutput {
-        result: RESULT.to_string(),
+        result: Arc::from(RESULT),
         output_hint: Some(output_hint.clone()),
     };
 
@@ -587,7 +586,7 @@ fn generated_output_returns_image_input_and_output_hint() {
         vec![
             FunctionCallOutputContentItem::InputImage {
                 image: ImageReference::Inline {
-                    image_url: format!("data:image/png;base64,{RESULT}")
+                    image_url: Arc::from(format!("data:image/png;base64,{RESULT}"))
                 },
                 detail: Some(DEFAULT_IMAGE_DETAIL),
             },
@@ -599,12 +598,12 @@ fn generated_output_returns_image_input_and_output_hint() {
 #[test]
 fn generated_output_returns_generated_image_helper_input_in_code_mode() {
     let output = GeneratedImageOutput {
-        result: RESULT.to_string(),
+        result: Arc::from(RESULT),
         output_hint: Some("generated image save hint".to_string()),
     };
 
     assert_eq!(
-        output.code_mode_result(&function_payload()),
+        output.code_mode_result(&function_payload()).into_json(),
         serde_json::json!({
             "image_url": format!("data:image/png;base64,{RESULT}"),
             "output_hint": "generated image save hint",
@@ -616,12 +615,12 @@ fn generated_output_returns_generated_image_helper_input_in_code_mode() {
 fn generated_output_omits_oversized_output_hint() {
     let long_path = "x".repeat(1024);
     let output = GeneratedImageOutput {
-        result: RESULT.to_string(),
+        result: Arc::from(RESULT),
         output_hint: image_generation_output_hint("/tmp", long_path),
     };
 
     assert_eq!(
-        output.code_mode_result(&function_payload()),
+        output.code_mode_result(&function_payload()).into_json(),
         serde_json::json!({
             "image_url": format!("data:image/png;base64,{RESULT}"),
         })
@@ -641,7 +640,7 @@ fn generated_output_omits_oversized_output_hint() {
         content_items,
         vec![FunctionCallOutputContentItem::InputImage {
             image: ImageReference::Inline {
-                image_url: format!("data:image/png;base64,{RESULT}")
+                image_url: Arc::from(format!("data:image/png;base64,{RESULT}"))
             },
             detail: Some(DEFAULT_IMAGE_DETAIL),
         }]
@@ -651,7 +650,7 @@ fn generated_output_omits_oversized_output_hint() {
 fn input_image(image: &str) -> ContentItem {
     ContentItem::InputImage {
         image: ImageReference::Inline {
-            image_url: format!("data:image/png;base64,{image}"),
+            image_url: Arc::from(format!("data:image/png;base64,{image}")),
         },
         detail: None,
     }
@@ -660,7 +659,7 @@ fn input_image(image: &str) -> ContentItem {
 fn image_output(image: &str) -> FunctionCallOutputPayload {
     FunctionCallOutputPayload::from_content_items(vec![FunctionCallOutputContentItem::InputImage {
         image: ImageReference::Inline {
-            image_url: format!("data:image/png;base64,{image}"),
+            image_url: Arc::from(format!("data:image/png;base64,{image}")),
         },
         detail: None,
     }])
@@ -672,7 +671,7 @@ fn expected_edit_request(prompt: &str, images: &[&str]) -> ImageEditRequest {
         images: images
             .iter()
             .map(|image| ImageReference::Inline {
-                image_url: format!("data:image/png;base64,{image}"),
+                image_url: Arc::from(format!("data:image/png;base64,{image}")),
             })
             .collect(),
         prompt: prompt.to_string(),

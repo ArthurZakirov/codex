@@ -46,7 +46,7 @@ async fn overlapping_mcp_login_preserves_first_start() {
     )
     .await
     .unwrap();
-    let snapshot = app.thread_event_channels[&thread_id]
+    let snapshot = app.threads.thread_event_channels[&thread_id]
         .store
         .lock()
         .await
@@ -68,8 +68,8 @@ async fn mcp_login_retry_suppresses_old_completion_and_late_browser_open() {
         .unwrap();
     let mut tui = crate::tui::test_support::make_test_tui().unwrap();
     let thread_id = ThreadId::new();
-    app.primary_thread_id = Some(thread_id);
-    app.active_thread_id = Some(thread_id);
+    app.bind_task_root(thread_id);
+    app.bind_thread_view(Some(thread_id));
     app.active_mcp_login_ids = HashMap::from([
         ("old".into(), ("enterprise".into(), Some("env-a".into()))),
         (
@@ -121,7 +121,7 @@ async fn mcp_login_retry_suppresses_old_completion_and_late_browser_open() {
     )
     .await
     .unwrap();
-    let snapshot = app.thread_event_channels[&thread_id]
+    let snapshot = app.threads.thread_event_channels[&thread_id]
         .store
         .lock()
         .await
@@ -152,7 +152,7 @@ async fn mcp_login_retry_suppresses_old_completion_and_late_browser_open() {
     )
     .await;
     assert_eq!(
-        app.thread_event_channels[&thread_id]
+        app.threads.thread_event_channels[&thread_id]
             .store
             .lock()
             .await
@@ -180,7 +180,7 @@ async fn mcp_login_retry_suppresses_old_completion_and_late_browser_open() {
             )),
         )
         .await;
-        let snapshot = app.thread_event_channels[&thread_id]
+        let snapshot = app.threads.thread_event_channels[&thread_id]
             .store
             .lock()
             .await
@@ -204,8 +204,8 @@ async fn mcp_login_results_survive_thread_switch_and_session_refresh() {
             .await
             .unwrap();
         let origin = ThreadId::new();
-        app.primary_thread_id = Some(origin);
-        app.active_thread_id = Some(ThreadId::new());
+        app.bind_task_root(origin);
+        app.bind_thread_view(Some(ThreadId::new()));
         app.active_mcp_login_ids
             .insert("login".into(), ("enterprise".into(), None));
         app.handle_app_server_event(
@@ -225,12 +225,15 @@ async fn mcp_login_results_survive_thread_switch_and_session_refresh() {
         .await;
         assert!(events.try_recv().is_err());
         let snapshot = {
-            let mut store = app.thread_event_channels[&origin].store.lock().await;
+            let mut store = app.threads.thread_event_channels[&origin]
+                .store
+                .lock()
+                .await;
             store.rebase_buffer_after_session_refresh();
             store.snapshot()
         };
         assert_eq!(snapshot.events.len(), 1);
-        app.active_thread_id = Some(origin);
+        app.bind_thread_view(Some(origin));
         for event in snapshot.events {
             app.handle_thread_event_replay(event);
         }
@@ -251,8 +254,8 @@ async fn rejected_mcp_login_retry_preserves_previous_result() {
         .unwrap();
     let mut tui = crate::tui::test_support::make_test_tui().unwrap();
     let thread_id = ThreadId::new();
-    app.primary_thread_id = Some(thread_id);
-    app.active_thread_id = Some(thread_id);
+    app.bind_task_root(thread_id);
+    app.bind_thread_view(Some(thread_id));
     app.active_mcp_login_ids
         .insert("old".into(), ("enterprise".into(), None));
     app.pending_mcp_login_start = Some(PendingMcpLoginStart {
@@ -279,7 +282,7 @@ async fn rejected_mcp_login_retry_preserves_previous_result() {
     .await;
     // The other server's result is already retained while this start is still pending.
     assert_eq!(
-        app.thread_event_channels[&thread_id]
+        app.threads.thread_event_channels[&thread_id]
             .store
             .lock()
             .await
@@ -298,7 +301,7 @@ async fn rejected_mcp_login_retry_preserves_previous_result() {
     )
     .await
     .unwrap();
-    let snapshot = app.thread_event_channels[&thread_id]
+    let snapshot = app.threads.thread_event_channels[&thread_id]
         .store
         .lock()
         .await
@@ -318,4 +321,78 @@ async fn rejected_mcp_login_retry_preserves_previous_result() {
         .collect::<Vec<_>>();
     assert_snapshot!("rejected_mcp_login_retry", messages.join("\n"));
     server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn resolved_sign_in_ignores_stale_back_and_late_reply() -> Result<()> {
+    let mut app = make_test_app().await;
+    let mut tui = crate::tui::test_support::make_test_tui()?;
+    let mut server = crate::start_embedded_app_server_for_picker(&app.config).await?;
+    app.enqueue_primary_thread_session(
+        test_thread_session(ThreadId::new(), test_path_buf("/tmp/project")),
+        Vec::new(),
+    )
+    .await?;
+
+    // Two subagents can use the same RPC ID on different connections.
+    let github = ThreadId::new();
+    let request_id = AppServerRequestId::Integer(9);
+    for (thread_id, name) in [(ThreadId::new(), "Calendar"), (github, "GitHub")] {
+        let request = ServerRequest::McpServerElicitationRequest {
+            request_id: request_id.clone(),
+            params: McpServerElicitationRequestParams {
+                environment_id: None,
+                thread_id: thread_id.to_string(),
+                turn_id: None,
+                server_name: "codex_apps".to_string(),
+                request: McpServerElicitationRequest::Url {
+                    meta: Some(serde_json::json!({
+                        "_codex_apps": {"connector_auth_failure": {"is_auth_failure": true}}
+                    })),
+                    message: format!("Reconnect {name}."),
+                    url: format!("https://chatgpt.com/apps/{name}"),
+                    elicitation_id: name.to_string(),
+                },
+            },
+        };
+        app.threads
+            .pending_app_server_requests
+            .note_server_request(&request);
+        app.enqueue_thread_request(thread_id, request).await?;
+    }
+    boxed_future!(app.handle_tui_event(&mut tui, &mut server, TuiEvent::Draw)).await?;
+    assert!(render_bottom_popup(&app.chat_widget, /*width*/ 80).contains("Reconnect GitHub."));
+
+    let resolved = ServerNotification::ServerRequestResolved(
+        codex_app_server_protocol::ServerRequestResolvedNotification {
+            thread_id: github.to_string(),
+            request_id: request_id.clone(),
+        },
+    );
+    app.handle_app_server_event(
+        &server,
+        codex_app_server_client::AppServerEvent::ServerNotification(Box::new(resolved)),
+    )
+    .await;
+    let remaining = render_bottom_popup(&app.chat_widget, /*width*/ 80);
+    assert!(remaining.contains("Reconnect Calendar."));
+    let back = TuiEvent::Key(KeyCode::Esc.into());
+    boxed_future!(app.handle_tui_event(&mut tui, &mut server, back)).await?;
+    assert_eq!(
+        render_bottom_popup(&app.chat_widget, /*width*/ 80),
+        remaining
+    );
+
+    // A reply queued before the notification must not produce a thread error.
+    let late_reply = Op::ResolveAppSignIn {
+        server_name: "codex_apps".to_string(),
+        request_id,
+        decision: codex_app_server_protocol::McpServerElicitationAction::Decline,
+    };
+    assert!(
+        app.try_resolve_app_server_request(github, &late_reply)
+            .await?
+    );
+    server.shutdown().await?;
+    Ok(())
 }

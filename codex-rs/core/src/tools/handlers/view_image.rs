@@ -1,3 +1,4 @@
+use codex_code_mode::CodeModeToolResult;
 use codex_exec_server::GetMetadataOptions;
 use codex_exec_server::ReadFileOptions;
 use codex_protocol::items::ImageViewItem;
@@ -14,6 +15,7 @@ use codex_utils_image::MAX_SANITIZED_IMAGE_BYTES;
 use codex_utils_image::PromptImageDecoder;
 use codex_utils_image::data_url_from_bytes;
 use serde::Deserialize;
+use std::sync::Arc;
 
 use crate::function_tool::FunctionCallError;
 use crate::image_preparation::ImagePreparationMode;
@@ -45,7 +47,7 @@ impl Default for ViewImageHandler {
             options: ViewImageToolOptions {
                 can_request_original_image_detail: false,
                 unified_image_budget: false,
-                include_environment_id: false,
+                environment_id_description: None,
             },
         }
     }
@@ -87,10 +89,7 @@ impl ToolExecutor<ToolInvocation> for ViewImageHandler {
         true
     }
 
-    fn handle<'a>(&'a self, invocation: ToolInvocation) -> codex_tools::ToolExecutorFuture<'a>
-    where
-        ToolInvocation: 'a,
-    {
+    fn handle(&self, invocation: ToolInvocation) -> codex_tools::ToolExecutorFuture<'_> {
         Box::pin(self.handle_call(invocation))
     }
 }
@@ -115,12 +114,12 @@ impl ViewImageHandler {
         let ToolInvocation {
             environments,
             session,
-            turn,
             step_context,
             payload,
             call_id,
             ..
         } = invocation;
+        let turn = step_context.turn.clone();
 
         let arguments = match payload {
             ToolPayload::Function { arguments } => arguments,
@@ -205,14 +204,15 @@ impl ViewImageHandler {
         };
 
         // Return the original so history can resize it and report the change to the model.
-        let image_url = data_url_from_bytes("application/octet-stream", &file_bytes);
+        let image_url: Arc<str> =
+            Arc::from(data_url_from_bytes("application/octet-stream", &file_bytes));
         if sanitize {
             // Check the image now so view_image can report an error before returning it.
             resize_image(&image_url, &mut Some(image_detail), mode).map_err(|_| invalid_image())?;
         }
 
         let item = TurnItem::ImageView(ImageViewItem {
-            id: call_id,
+            id: call_id.into(),
             path: path_uri,
         });
         session.emit_turn_item_started(turn.as_ref(), &item).await;
@@ -240,7 +240,7 @@ impl CoreToolRuntime for ViewImageHandler {
 }
 
 pub struct ViewImageOutput {
-    image_url: String,
+    image_url: Arc<str>,
     image_detail: ImageDetail,
     unified_image_budget: bool,
 }
@@ -273,15 +273,16 @@ impl ToolOutput for ViewImageOutput {
         }
     }
 
-    fn code_mode_result(&self, _payload: &ToolPayload) -> serde_json::Value {
-        if self.unified_image_budget {
+    fn code_mode_result(&self, _payload: &ToolPayload) -> CodeModeToolResult {
+        let value = if self.unified_image_budget {
             serde_json::json!({ "image_url": self.image_url })
         } else {
             serde_json::json!({
                 "image_url": self.image_url,
                 "detail": self.image_detail
             })
-        }
+        };
+        CodeModeToolResult::from(value)
     }
 }
 
@@ -313,7 +314,7 @@ mod tests {
     use std::sync::Arc;
     use tokio::sync::Mutex;
 
-    fn replace_primary_environment_cwd(turn: &mut crate::TurnContext, cwd: AbsolutePathBuf) {
+    fn replace_default_environment_cwd(turn: &mut crate::TurnContext, cwd: AbsolutePathBuf) {
         let mut current = turn
             .initial_environments
             .turn_environments()
@@ -349,7 +350,7 @@ mod tests {
     #[test]
     fn log_preview_omits_image_data() {
         let output = ViewImageOutput {
-            image_url: "data:image/png;base64,AAA".to_string(),
+            image_url: Arc::from("data:image/png;base64,AAA"),
             image_detail: DEFAULT_IMAGE_DETAIL,
             unified_image_budget: false,
         };
@@ -360,14 +361,16 @@ mod tests {
     #[test]
     fn code_mode_result_returns_image_url_object() {
         let output = ViewImageOutput {
-            image_url: "data:image/png;base64,AAA".to_string(),
+            image_url: Arc::from("data:image/png;base64,AAA"),
             image_detail: DEFAULT_IMAGE_DETAIL,
             unified_image_budget: false,
         };
 
-        let result = output.code_mode_result(&ToolPayload::Function {
-            arguments: "{}".to_string(),
-        });
+        let result = output
+            .code_mode_result(&ToolPayload::Function {
+                arguments: "{}".to_string(),
+            })
+            .into_json();
 
         assert_eq!(
             result,
@@ -384,7 +387,7 @@ mod tests {
         let image_dir = tempfile::tempdir().expect("create image temp dir");
         let image_cwd = image_dir.abs();
 
-        replace_primary_environment_cwd(&mut turn, image_cwd.clone());
+        replace_default_environment_cwd(&mut turn, image_cwd.clone());
         let image_path = image_cwd.join("image.png");
         std::fs::write(image_path.as_path(), tiny_png()).expect("write test image");
         Arc::make_mut(&mut turn.config)
@@ -394,7 +397,7 @@ mod tests {
         let TurnEnvironmentState::Ready(environment) =
             &mut turn.initial_environments.environments[0]
         else {
-            panic!("primary environment should be ready");
+            panic!("default environment should be ready");
         };
         environment.config_mut().permission_profile =
             PermissionProfileSnapshot::legacy(PermissionProfile::from_runtime_permissions(
@@ -410,10 +413,9 @@ mod tests {
             .handle(ToolInvocation {
                 session: Arc::new(session),
                 step_context: StepContext::for_test(Arc::clone(&turn)),
-                turn,
                 cancellation_token: tokio_util::sync::CancellationToken::new(),
                 tracker: Arc::new(Mutex::new(TurnDiffTracker::new())),
-                call_id: "call-view-image".to_string(),
+                call_id: "call-view-image".into(),
                 tool_name: codex_tools::ToolName::plain("view_image"),
                 source: ToolCallSource::Direct,
                 native_call: None,
@@ -442,10 +444,9 @@ mod tests {
             .handle(ToolInvocation {
                 session: Arc::new(session),
                 step_context: StepContext::for_test(Arc::clone(&turn)),
-                turn,
                 cancellation_token: tokio_util::sync::CancellationToken::new(),
                 tracker: Arc::new(Mutex::new(TurnDiffTracker::new())),
-                call_id: "call-view-image".to_string(),
+                call_id: "call-view-image".into(),
                 tool_name: codex_tools::ToolName::plain("view_image"),
                 source: ToolCallSource::Direct,
                 native_call: None,
@@ -471,13 +472,13 @@ mod tests {
         let image_dir = tempfile::tempdir().expect("create image temp dir");
         let image_cwd = image_dir.abs();
 
-        replace_primary_environment_cwd(&mut turn, image_cwd.clone());
+        replace_default_environment_cwd(&mut turn, image_cwd.clone());
         let image_path = image_cwd.join("image.png");
         std::fs::write(image_path.as_path(), tiny_png()).expect("write test image");
         let TurnEnvironmentState::Ready(environment) =
             &mut turn.initial_environments.environments[0]
         else {
-            panic!("primary environment should be ready");
+            panic!("default environment should be ready");
         };
         environment.config_mut().permission_profile =
             PermissionProfileSnapshot::legacy(PermissionProfile::Disabled);
@@ -487,10 +488,9 @@ mod tests {
             .handle(ToolInvocation {
                 session: Arc::new(session),
                 step_context: StepContext::for_test(Arc::clone(&turn)),
-                turn,
                 cancellation_token: tokio_util::sync::CancellationToken::new(),
                 tracker: Arc::new(Mutex::new(TurnDiffTracker::new())),
-                call_id: "call-view-image".to_string(),
+                call_id: "call-view-image".into(),
                 tool_name: codex_tools::ToolName::plain("view_image"),
                 source: ToolCallSource::Direct,
                 native_call: None,
@@ -510,14 +510,14 @@ mod tests {
         let image_dir = tempfile::tempdir().expect("create image temp dir");
         let image_cwd = image_dir.abs();
 
-        replace_primary_environment_cwd(&mut turn, image_cwd.clone());
+        replace_default_environment_cwd(&mut turn, image_cwd.clone());
         let image_path = image_cwd.join("not-an-image.txt");
         std::fs::write(image_path.as_path(), b"arbitrary file contents")
             .expect("write invalid image");
         let TurnEnvironmentState::Ready(environment) =
             &mut turn.initial_environments.environments[0]
         else {
-            panic!("primary environment should be ready");
+            panic!("default environment should be ready");
         };
         environment.config_mut().permission_profile =
             PermissionProfileSnapshot::legacy(PermissionProfile::Disabled);
@@ -527,10 +527,9 @@ mod tests {
             .handle(ToolInvocation {
                 session: Arc::new(session),
                 step_context: StepContext::for_test(Arc::clone(&turn)),
-                turn,
                 cancellation_token: tokio_util::sync::CancellationToken::new(),
                 tracker: Arc::new(Mutex::new(TurnDiffTracker::new())),
-                call_id: "call-view-image".to_string(),
+                call_id: "call-view-image".into(),
                 tool_name: codex_tools::ToolName::plain("view_image"),
                 source: ToolCallSource::CodeMode {
                     cell_id: "cell-1".to_string(),

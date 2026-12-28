@@ -93,6 +93,9 @@ mod updates;
 mod windows_dev_drive;
 
 #[cfg(test)]
+#[path = "doctor/auth_tests.rs"]
+mod auth_tests;
+#[cfg(test)]
 #[path = "doctor/desktop_tests.rs"]
 mod desktop_tests;
 
@@ -445,7 +448,7 @@ async fn build_report(
                 },
                 async {
                     run_sync_check("auth", progress.clone(), || match &auth_manager_result {
-                        Ok(_) => auth_check(config),
+                        Ok(manager) => auth_check(config, manager.is_workload_identity_selected()),
                         Err(error) => DoctorCheck::new(
                             "auth.load",
                             "auth",
@@ -649,6 +652,7 @@ async fn load_config(
         &root_config_overrides,
         LoaderOverrides::default(),
         overrides,
+        /*resolution*/ None,
     )
     .await?
     .build()
@@ -1226,7 +1230,7 @@ fn config_toml_details(config: &Config, details: &mut Vec<String>) {
     }
 }
 
-fn auth_check(config: &Config) -> DoctorCheck {
+fn auth_check(config: &Config, workload_identity_authenticated: bool) -> DoctorCheck {
     let mut details = Vec::new();
     let auth_path = config.codex_home.join("auth.json");
     details.push(format!(
@@ -1257,6 +1261,17 @@ fn auth_check(config: &Config) -> DoctorCheck {
         env_var_present,
     ) {
         return check;
+    }
+
+    if workload_identity_authenticated {
+        return DoctorCheck::new(
+            "auth.credentials",
+            "auth",
+            CheckStatus::Ok,
+            "authenticated using workload identity",
+        )
+        .details(details)
+        .detail("Run codex login status to check the current login.");
     }
 
     match load_auth_dot_json(
@@ -1909,6 +1924,7 @@ fn terminal_name(info: &TerminalInfo) -> &'static str {
         TerminalName::AppleTerminal => "Apple Terminal",
         TerminalName::Ghostty => "Ghostty",
         TerminalName::Rex => "Rex",
+        TerminalName::Orca => "Orca",
         TerminalName::Iterm2 => "iTerm2",
         TerminalName::WarpTerminal => "Warp",
         TerminalName::VsCode => "VS Code",
@@ -2514,6 +2530,7 @@ fn websocket_error_detail(err: &ApiError) -> String {
         ApiError::ContentFilter
         | ApiError::WebsocketMessageTooLarge
         | ApiError::ContextWindowExceeded
+        | ApiError::SpendLimitExceeded(_)
         | ApiError::QuotaExceeded
         | ApiError::UsageNotIncluded
         | ApiError::SessionBudgetExceeded
@@ -2543,6 +2560,9 @@ fn websocket_error_detail(err: &ApiError) -> String {
         }
         ApiError::AccessProgramNotEnabled { .. } => {
             "handshake error: access program not enabled".to_string()
+        }
+        ApiError::StrongSessionRequired { .. } => {
+            "handshake error: stronger sign-in required".to_string()
         }
         ApiError::CyberPolicy { .. } => "handshake error: cyber policy: [redacted]".to_string(),
         ApiError::BioPolicy { .. } => "handshake error: bio policy: [redacted]".to_string(),
@@ -3379,11 +3399,12 @@ mod tests {
             ApiError::InvalidRequest { message: message() },
             ApiError::InvalidAudioInput {
                 message: message(),
-                per_recording: true,
+                kind: codex_protocol::error::AudioInputErrorKind::Recording,
             },
             ApiError::ModelNotFound {
                 message: message(),
                 status: Some(http::StatusCode::NOT_FOUND),
+                subreason: None,
             },
             ApiError::InvalidPrompt { message: message() },
             ApiError::ContentPolicyViolation {
@@ -3391,6 +3412,7 @@ mod tests {
                 status: None,
             },
             ApiError::AccessProgramNotEnabled { message: message() },
+            ApiError::StrongSessionRequired { message: message() },
             ApiError::CyberPolicy { message: message() },
             ApiError::BioPolicy { message: message() },
             ApiError::MisalignmentPolicyViolation {
@@ -3418,6 +3440,7 @@ mod tests {
                 "handshake error: invalid prompt: [redacted]",
                 "handshake error: content policy violation",
                 "handshake error: access program not enabled",
+                "handshake error: stronger sign-in required",
                 "handshake error: cyber policy: [redacted]",
                 "handshake error: bio policy: [redacted]",
                 "handshake error: misalignment policy violation: [redacted]",

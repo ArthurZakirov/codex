@@ -136,7 +136,10 @@ impl Drop for Permit {
 }
 
 #[derive(Debug, Default)]
-pub(super) struct BudgetCache(pub(super) Mutex<bool>);
+pub(super) struct BudgetCache {
+    pub(super) exhausted: Mutex<bool>,
+    checks: std::sync::atomic::AtomicUsize,
+}
 
 impl ModelRequestContributor for BudgetCache {
     fn request(&self, _input: ModelRequestInput<'_>) -> Option<Box<dyn ModelResponseInterceptor>> {
@@ -144,7 +147,9 @@ impl ModelRequestContributor for BudgetCache {
     }
 
     fn budget_exhausted<'a>(&'a self, _thread_id: &'a str) -> ExtensionFuture<'a, bool> {
-        Box::pin(async { *self.0.lock().await })
+        self.checks
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Box::pin(async { *self.exhausted.lock().await })
     }
 }
 
@@ -179,6 +184,7 @@ async fn country_settings_follow_step_and_turn_lifetimes(live_update: bool) -> R
         name: "check_status".into(),
         description: "Check status.".into(),
         input_schema: json!({"type": "object", "properties": {}}),
+        output_schema: None,
         defer_loading: false,
     })];
     let thread = test.thread_manager.start_thread(options).await?.thread;
@@ -279,6 +285,7 @@ async fn budget_is_checked_again_after_tool_call(exhausted: bool) -> Result<()> 
         name: TOOL_NAME.into(),
         description: "Check the release status.".into(),
         input_schema: json!({"type": "object", "properties": {}}),
+        output_schema: None,
         defer_loading: false,
     })];
     let thread = test.thread_manager.start_thread(options).await?.thread;
@@ -293,7 +300,8 @@ async fn budget_is_checked_again_after_tool_call(exhausted: bool) -> Result<()> 
         |event| matches!(event, EventMsg::DynamicToolCallRequest(call) if call.call_id == CALL_ID),
     )
     .await;
-    *budget.0.lock().await = exhausted;
+    *budget.exhausted.lock().await = exhausted;
+    budget.checks.store(0, std::sync::atomic::Ordering::Relaxed);
     thread
         .submit(Op::DynamicToolResponse {
             id: CALL_ID.into(),
@@ -311,6 +319,19 @@ async fn budget_is_checked_again_after_tool_call(exhausted: bool) -> Result<()> 
         unreachable!();
     };
     let request_count = responses::received_responses_requests(&server).await.len();
+    // The macOS trust check runs on the blocking pool even for a cached client.
+    let immediate = !cfg!(target_os = "macos")
+        && test
+            .config
+            .http_client_factory()
+            .reuse_key()
+            .await
+            .is_some();
+    let expected_checks = if exhausted || immediate { 1 } else { 2 };
+    assert_eq!(
+        budget.checks.load(std::sync::atomic::Ordering::Relaxed),
+        expected_checks
+    );
     if exhausted {
         assert_eq!(
             completed.error.and_then(|error| error.codex_error_info),
@@ -487,7 +508,7 @@ async fn model_request_gates_websocket_output_but_not_warmup() -> Result<()> {
                 .expect("enable InterruptOnCancel feature");
         })
         .with_extensions(Arc::new(registry.build()));
-    let test = builder.build_with_websocket_server(&server).await?;
+    let test = builder.build_with_prewarmed_websocket(&server).await?;
     test.codex
         .start_or_steer_turn(TurnInputRequest::user_input(vec![UserInput::Text {
             text: "hello".into(),

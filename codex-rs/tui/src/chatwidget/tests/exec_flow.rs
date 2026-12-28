@@ -10,7 +10,8 @@ async fn external_writer_snapshot_freezes_active_command_and_mcp_rows() {
             make_chatwidget_manual(/*model_override*/ None).await;
         chat.on_task_started();
         if active_mcp {
-            chat.transcript.active_cell = Some(Box::new(history_cell::new_active_mcp_tool_call(
+            let calls = ActiveMcpCalls::default();
+            calls.start(history_cell::new_active_mcp_tool_call(
                 "mcp-running".to_string(),
                 McpInvocation {
                     environment_id: None,
@@ -19,7 +20,8 @@ async fn external_writer_snapshot_freezes_active_command_and_mcp_rows() {
                     arguments: None,
                 },
                 /*animations_enabled*/ true,
-            )));
+            ));
+            chat.transcript.active_cell = Some(Box::new(calls));
         } else {
             begin_exec(&mut chat, "call-running", "sleep 5");
         }
@@ -35,6 +37,7 @@ async fn external_writer_snapshot_freezes_active_command_and_mcp_rows() {
         rendered.push(lines_to_single_string(&cell.display_lines(/*width*/ 80)));
         if active_mcp {
             assert!(cell.transcript_animation_tick().is_none());
+            assert!(!cell.is_pending_tool());
         } else {
             assert!(
                 !cell
@@ -78,6 +81,14 @@ async fn replayed_background_terminals_belong_to_the_displayed_thread() {
     };
     fork.track_unified_exec_process_end(&exited.item_id, Some(&exited.process_id));
     fork.restore_background_terminals(request_id, vec![live, exited]);
+    for chunk in [
+        "starting\n\x1b]0;Building\x07Warning\n10%\r50%\r\x1b[",
+        "K\x1b]0;Done\x1b",
+        "\\100%\r",
+        "\nDone\ncleared\r\x1b[K",
+    ] {
+        fork.on_exec_command_output_delta("child-call", chunk);
+    }
     fork.add_ps_output();
     let history = drain_insert_history(&mut events)
         .iter()
@@ -89,6 +100,9 @@ async fn replayed_background_terminals_belong_to_the_displayed_thread() {
     Background terminals
 
       • sleep 200
+        ↳ Warning
+          100%
+          Done
     ");
 }
 
@@ -96,8 +110,9 @@ async fn replayed_background_terminals_belong_to_the_displayed_thread() {
 async fn replayed_command_completion_preserves_tracking_without_duplicate_starts() {
     let (mut chat, mut rx, _op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
     chat.on_task_started();
-    let mut item =
-        begin_unified_exec_startup(&mut chat, "call-replay", "process-replay", "cat replay");
+    let token = "eHh4".repeat(448);
+    let command = format!("printf '%s' '{token}' | base64 -d | git apply --whitespace=nowarn");
+    let mut item = begin_unified_exec_startup(&mut chat, "call-replay", "process-replay", &command);
     if let AppServerThreadItemPayload::CommandExecution { status, .. } = &mut item {
         *status = AppServerCommandExecutionStatus::Completed;
     }
@@ -115,14 +130,13 @@ async fn replayed_command_completion_preserves_tracking_without_duplicate_starts
 
     assert!(chat.running_commands.is_empty());
     assert!(chat.unified_exec_processes.is_empty());
-    let history = drain_insert_history(&mut rx)
-        .iter()
-        .map(|lines| lines_to_single_string(lines))
-        .collect::<Vec<_>>();
-    assert_eq!(
-        history,
-        vec!["• Ran cat replay\n  └ (no output)\n".to_string()]
-    );
+    let history = drain_insert_history_with(&mut rx, |cell| cell.display_lines(u16::MAX));
+    assert_eq!(history.len(), 1);
+    let rendered = lines_to_single_string(&history[0]).replace(&token, "<base64>");
+    insta::assert_snapshot!(rendered, @r"
+    • Ran printf '%s' '<base64>' | base64 -d | git apply --whitespace=nowarn
+      └ (no output)
+    ");
 }
 
 #[tokio::test]
@@ -132,7 +146,8 @@ async fn replayed_completion_preserves_unrelated_running_command() {
         chat.on_task_started();
         let mut completed = begin_exec(&mut chat, "call-running", "sleep 5");
         if active_mcp {
-            chat.transcript.active_cell = Some(Box::new(history_cell::new_active_mcp_tool_call(
+            let calls = ActiveMcpCalls::default();
+            calls.start(history_cell::new_active_mcp_tool_call(
                 "mcp-running".to_string(),
                 McpInvocation {
                     environment_id: None,
@@ -141,7 +156,8 @@ async fn replayed_completion_preserves_unrelated_running_command() {
                     arguments: None,
                 },
                 /*animations_enabled*/ false,
-            )));
+            ));
+            chat.transcript.active_cell = Some(Box::new(calls));
         }
         if let AppServerThreadItemPayload::CommandExecution {
             id,
@@ -289,6 +305,7 @@ async fn adjacent_exploration_groups_across_reasoning_live_and_replayed() {
             let mut item = AppServerThreadItemPayload::CommandExecution {
                 model_context: None,
                 sandbox_type: None,
+                executor_environment_id: None,
                 id: id.to_string(),
                 command: codex_shell_command::parse_command::shlex_join(&command),
                 cwd: chat.config.cwd.clone().into(),
@@ -384,6 +401,7 @@ async fn replayed_commands_preserve_individual_output_and_failure_status() {
         AppServerThreadItemPayload::CommandExecution {
             model_context: None,
             sandbox_type: None,
+            executor_environment_id: None,
             id: id.to_string(),
             command: format!("printf {output}"),
             cwd: cwd.clone().into(),
@@ -587,6 +605,7 @@ async fn exec_end_without_begin_uses_event_command() {
         AppServerThreadItemPayload::CommandExecution {
             model_context: None,
             sandbox_type: None,
+            executor_environment_id: None,
             id: "call-orphan".to_string(),
             command: codex_shell_command::parse_command::shlex_join(&command),
             cwd: cwd.into(),
@@ -618,15 +637,13 @@ async fn exec_end_without_begin_uses_event_command() {
 #[tokio::test]
 async fn exec_end_without_begin_does_not_flush_unrelated_running_exploring_cell() {
     let (mut chat, mut rx, _op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
+    let orphan =
+        begin_unified_exec_startup(&mut chat, "call-orphan", "proc-1", "echo repro-marker");
     chat.on_task_started();
 
     begin_exec(&mut chat, "call-exploring", "cat /dev/null");
     assert!(drain_insert_history(&mut rx).is_empty());
     assert!(active_blob(&chat).contains("Read null"));
-
-    let orphan =
-        begin_unified_exec_startup(&mut chat, "call-orphan", "proc-1", "echo repro-marker");
-    assert!(drain_insert_history(&mut rx).is_empty());
 
     end_exec(
         &mut chat,
@@ -661,6 +678,7 @@ async fn exec_end_without_begin_does_not_flush_unrelated_running_exploring_cell(
 #[tokio::test]
 async fn exec_end_without_begin_flushes_completed_unrelated_exploring_cell() {
     let (mut chat, mut rx, _op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
+    let orphan = begin_unified_exec_startup(&mut chat, "call-after", "proc-1", "echo after");
     chat.on_task_started();
 
     let begin_ls = begin_exec(&mut chat, "call-ls", "ls -la");
@@ -668,7 +686,6 @@ async fn exec_end_without_begin_flushes_completed_unrelated_exploring_cell() {
     assert!(drain_insert_history(&mut rx).is_empty());
     assert!(active_blob(&chat).contains("ls -la"));
 
-    let orphan = begin_unified_exec_startup(&mut chat, "call-after", "proc-1", "echo after");
     end_exec(&mut chat, orphan, "after\n", "", /*exit_code*/ 0);
 
     let cells = drain_insert_history(&mut rx);
@@ -767,26 +784,37 @@ async fn exec_history_shows_unified_exec_tool_calls() {
     let (mut chat, _rx, _op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
     chat.on_task_started();
 
-    let begin = begin_exec_with_source(
-        &mut chat,
-        "call-startup",
-        "ls",
-        ExecCommandSource::UnifiedExecStartup,
-    );
-    end_exec(&mut chat, begin, "", "", /*exit_code*/ 0);
+    for (id, command) in [
+        ("call-startup", "ls"),
+        (
+            "call-search",
+            "fd --max-depth 1 --type f -e py . repro/scripts",
+        ),
+    ] {
+        let begin = begin_exec_with_source(
+            &mut chat,
+            id,
+            command,
+            ExecCommandSource::UnifiedExecStartup,
+        );
+        end_exec(&mut chat, begin, "", "", /*exit_code*/ 0);
+    }
 
-    let blob = active_blob(&chat);
-    assert_eq!(blob, "• Explored\n  └ List ls\n");
+    insta::assert_snapshot!(active_blob(&chat), @r"
+• Explored
+  └ List ls
+    Search . in scripts
+");
 }
 
 #[tokio::test]
 async fn unified_exec_unknown_end_with_active_exploring_cell_snapshot() {
     let (mut chat, mut rx, _op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
+    let orphan =
+        begin_unified_exec_startup(&mut chat, "call-orphan", "proc-1", "echo repro-marker");
     chat.on_task_started();
 
     begin_exec(&mut chat, "call-exploring", "cat /dev/null");
-    let orphan =
-        begin_unified_exec_startup(&mut chat, "call-orphan", "proc-1", "echo repro-marker");
     end_exec(
         &mut chat,
         orphan,
@@ -809,28 +837,50 @@ async fn unified_exec_unknown_end_with_active_exploring_cell_snapshot() {
 }
 
 #[tokio::test]
-async fn unified_exec_end_after_task_complete_is_suppressed() {
+async fn unified_exec_late_exit_updates_the_original_row() -> color_eyre::Result<()> {
     let (mut chat, mut rx, _op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
+    chat.local_settings.tui.animations = false;
     chat.on_task_started();
-
-    let begin = begin_exec_with_source(
-        &mut chat,
-        "call-startup",
-        "echo unified exec startup",
-        ExecCommandSource::UnifiedExecStartup,
-    );
-    drain_insert_history(&mut rx);
-
+    let slow = begin_unified_exec_startup(&mut chat, "slow", "1", "sleep 20; echo marker; exit 1");
+    let started = active_blob(&chat);
+    let quick = begin_unified_exec_startup(&mut chat, "quick", "2", "echo quick");
+    end_exec(&mut chat, quick, "quick\n", "", /*exit_code*/ 0);
+    complete_assistant_message(&mut chat, "msg-1", "Finished.", /*phase*/ None);
     chat.on_task_complete(
         /*last_agent_message*/ None, /*completion*/ None, /*from_replay*/ false,
     );
-    end_exec(&mut chat, begin, "", "", /*exit_code*/ 0);
+    end_exec(&mut chat, slow, "marker\n", "", /*exit_code*/ 1);
+    assert!(chat.unified_exec_processes.is_empty());
+    assert!(!chat.is_task_running_for_test());
 
-    let cells = drain_insert_history(&mut rx);
-    assert!(
-        cells.is_empty(),
-        "expected unified exec end after task complete to be suppressed"
+    let mut app = crate::app::test_support::make_test_app().await;
+    let mut tui = crate::tui::test_support::make_test_tui()?;
+    // Opening the transcript buffers the actual native scrollback lines for inspection.
+    app.open_transcript_overlay(&mut tui);
+    while let Ok(event) = rx.try_recv() {
+        match event {
+            AppEvent::InsertHistoryCell(cell) => app.insert_history_cell(&mut tui, cell),
+            AppEvent::CompleteBackgroundCommand(cell) => {
+                app.complete_background_command(&mut tui, cell)
+            }
+            _ => {}
+        }
+    }
+    let native = lines_to_single_string(&crate::terminal_hyperlinks::visible_lines(
+        app.deferred_history_lines.clone(),
+    ));
+    let finished = app
+        .transcript_cells
+        .iter()
+        .map(|cell| lines_to_single_string(&cell.transcript_lines(/*width*/ 80)))
+        .collect::<String>();
+    assert_chatwidget_snapshot!(
+        "unified_exec_late_exit",
+        format!(
+            "Active\n{started}\nNative scrollback\n{native}\nTranscript after exit\n{finished}"
+        )
     );
+    Ok(())
 }
 
 #[tokio::test]
@@ -948,6 +998,7 @@ async fn unified_exec_wait_status_header_updates_on_late_command_display() {
         call_id: "call-1".to_string(),
         command_display: "sleep 5".to_string(),
         recent_chunks: Vec::new(),
+        pending: Default::default(),
     });
 
     terminal_interaction(&mut chat, "call-1", "proc-1", "");
@@ -1059,6 +1110,7 @@ async fn unified_exec_empty_then_non_empty_snapshot() {
     terminal_interaction(&mut chat, "call-wait-2a", "proc-2", "");
     terminal_interaction(&mut chat, "call-wait-2b", "proc-2", "ls\n");
 
+    chat.flush_active_cell();
     let cells = drain_insert_history_transcript(&mut rx);
     let combined = cells
         .iter()
@@ -1085,28 +1137,14 @@ async fn unified_exec_non_empty_then_empty_snapshots() {
         .expect("status indicator should be visible");
     assert_eq!(status.header(), "Waiting for background terminal");
     assert_eq!(status.details(), Some("just fix"));
-    let pre_cells = drain_insert_history_transcript(&mut rx);
-    let active_combined = pre_cells
-        .iter()
-        .map(|lines| lines_to_single_string(lines))
-        .collect::<String>();
+    let active_combined =
+        lines_to_single_string(&chat.active_cell_transcript_lines(/*width*/ 80).unwrap());
     assert_chatwidget_snapshot!("unified_exec_non_empty_then_empty_active", active_combined);
 
     handle_turn_completed(&mut chat, "turn-1", /*duration_ms*/ None);
 
-    let post_cells = drain_insert_history_transcript_normalized(&mut rx);
-    let mut combined = pre_cells
-        .iter()
-        .map(|lines| lines_to_single_string(lines))
-        .collect::<String>();
-    let post = post_cells
-        .iter()
-        .map(|lines| lines_to_single_string(lines))
-        .collect::<String>();
-    if !combined.is_empty() && !post.is_empty() {
-        combined.push('\n');
-    }
-    combined.push_str(&post);
+    let combined =
+        lines_to_single_string(&drain_insert_history_transcript_normalized(&mut rx).concat());
     assert_chatwidget_snapshot!("unified_exec_non_empty_then_empty_after", combined);
 }
 
@@ -1290,7 +1328,8 @@ async fn bang_shell_enter_while_task_running_submits_run_user_shell_command() {
     let configured = crate::session_state::ThreadSessionState {
         read_only_history: false,
         thread_settings_confirmed: true,
-        primary_environment_cwd: None,
+        confirmed_permissions: None,
+        default_environment_cwd: None,
         daybreak_enabled: false,
         windows_sandbox_host: crate::app::WindowsSandboxHost::Local,
         thread_id,
@@ -1304,7 +1343,7 @@ async fn bang_shell_enter_while_task_running_submits_run_user_shell_command() {
         approvals_reviewer: ApprovalsReviewer::User,
         permission_profile: PermissionProfile::read_only(),
         active_permission_profile: None,
-        cwd: test_path_buf("/home/user/project").abs(),
+        cwd: test_path_buf("/home/user/project").abs().into(),
         runtime_workspace_roots: Vec::new(),
         instruction_source_paths: Vec::new(),
         reasoning_effort: Some(ReasoningEffortConfig::default()),
@@ -1338,6 +1377,11 @@ async fn bang_shell_enter_while_task_running_submits_run_user_shell_command() {
 async fn user_message_during_user_shell_command_is_queued_not_steered() {
     let (mut chat, _rx, mut op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
     chat.thread_id = Some(ThreadId::new());
+    chat.on_task_started();
+    begin_unified_exec_startup(&mut chat, "background", "1", "sleep 20");
+    chat.on_task_complete(
+        /*last_agent_message*/ None, /*completion*/ None, /*from_replay*/ false,
+    );
     handle_turn_started(&mut chat, "turn-1");
     let begin = begin_exec_with_source(
         &mut chat,
@@ -1633,7 +1677,6 @@ async fn interrupt_preserves_unified_exec_wait_streak_snapshot() {
 
     handle_turn_interrupted(&mut chat, "turn-1");
 
-    end_exec(&mut chat, begin, "", "", /*exit_code*/ 0);
     let cells = drain_insert_history(&mut rx);
     let combined = cells
         .iter()
@@ -1642,6 +1685,12 @@ async fn interrupt_preserves_unified_exec_wait_streak_snapshot() {
         .join("\n");
     let snapshot = format!("cells={}\n{combined}", cells.len());
     assert_chatwidget_snapshot!("interrupt_preserves_unified_exec_wait_streak", snapshot);
+
+    end_exec(&mut chat, begin, "", "", /*exit_code*/ 0);
+    assert!(
+        std::iter::from_fn(|| rx.try_recv().ok())
+            .any(|event| matches!(event, AppEvent::CompleteBackgroundCommand(_)))
+    );
 }
 
 #[tokio::test]

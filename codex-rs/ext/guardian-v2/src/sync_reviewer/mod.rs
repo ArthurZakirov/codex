@@ -91,11 +91,6 @@ impl ThreadLifecycleContributor<Config> for GuardianExtension {
                             options.session_source =
                                 Some(SessionSource::Internal(InternalSessionSource::Guardian));
                             options.thread_source = Some(ThreadSource::GuardianReview);
-                            // This is the backend reviewer model, independent of current login.
-                            // Core checks the selected model and auth on each request attempt.
-                            options.thread_extension_init.insert(
-                                codex_core::guardian_review::reviewer_headers(&options.config),
-                            );
                             options
                                 .thread_extension_init
                                 .insert(SessionIsolation::Isolated);
@@ -157,6 +152,10 @@ impl ThreadLifecycleContributor<Config> for GuardianExtension {
     ) -> ExtensionFuture<'a, ()> {
         Box::pin(async move {
             if input.session_source.is_internal()
+                || input
+                    .thread_store
+                    .get::<Arc<dyn codex_core::guardian_review::AttachedReviewer>>()
+                    .is_some()
                 || !matches!(
                     input.config.permissions.approval_policy.value(),
                     AskForApproval::OnRequest | AskForApproval::Granular(_)

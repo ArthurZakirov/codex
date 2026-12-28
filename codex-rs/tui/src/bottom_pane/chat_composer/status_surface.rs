@@ -3,9 +3,41 @@
 //! Shortcut help grows above the input, preserving status and close rows below it even when clipped.
 
 use super::*;
+use crate::bottom_pane::footer::status_line_right_indicator_line;
 use ratatui::layout::Size;
 
 impl ChatComposer {
+    pub(crate) fn status_line_area(&self) -> Rect {
+        self.footer.status_line_area.get()
+    }
+
+    pub(crate) fn status_line_content(&self) -> Option<&StatusLine> {
+        self.footer.status_line_value.as_ref()
+    }
+
+    pub(super) fn mode_indicator_line(&self, show_cycle_hint: bool) -> Option<Line<'static>> {
+        let mut spans: Vec<Span<'static>> = Vec::new();
+        if let Some(vim_mode) = self.vim_mode_indicator_span() {
+            spans.push(vim_mode);
+        }
+        if let Some(indicators) = status_line_right_indicator_line(
+            self.footer.collaboration_mode_indicator,
+            self.footer.goal_status_indicator.as_ref(),
+            self.footer.ide_context_active,
+            show_cycle_hint,
+        ) {
+            if !spans.is_empty() {
+                spans.push(" | ".dim());
+            }
+            spans.extend(indicators.spans);
+        }
+        if spans.is_empty() {
+            None
+        } else {
+            Some(Line::from(spans))
+        }
+    }
+
     pub(crate) fn set_status_line(&mut self, status_line: Option<StatusLine>) -> bool {
         if self.footer.status_line_value == status_line {
             return false;
@@ -35,6 +67,35 @@ impl ChatComposer {
         }
         self.footer.side_conversation_context_label = label;
         true
+    }
+
+    pub(super) fn visible_side_conversation_context_label(&self) -> Option<&str> {
+        let label = self.footer.side_conversation_context_label.as_deref()?;
+        if !label.ends_with(" to stop & leave") {
+            return Some(label);
+        }
+        // Reconnects and handoffs own the keys. Replay-only threads still allow
+        // navigation, even though they cannot accept new turns.
+        let (without_stop, _) = label.rsplit_once(" · ")?;
+        if self.popup_active()
+            || self.footer.hint_override.is_some()
+            || self
+                .popups
+                .restricted_input_mode
+                .is_some_and(|mode| mode == RestrictedInputMode::Disconnected || mode.is_handoff())
+        {
+            if let Some((context, cycle)) = without_stop.rsplit_once(" · ")
+                && cycle.ends_with(" to cycle")
+            {
+                return Some(context);
+            }
+            return Some(without_stop);
+        }
+        // Match the empty-composer check for leaving, including uncommitted typing.
+        if !self.is_empty() || self.is_in_paste_burst() {
+            return Some(without_stop);
+        }
+        Some(label)
     }
 
     pub(super) fn status_surface_height(
@@ -101,6 +162,7 @@ impl ChatComposer {
         buf: &mut Buffer,
         options: ComposerRenderOptions<'_>,
     ) {
+        self.footer.status_line_area.set(area);
         if area.is_empty() {
             return;
         }

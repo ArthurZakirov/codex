@@ -85,6 +85,53 @@ pub(super) fn parse(header: &str, body: &[&str]) -> Result<Graph, RenderError> {
             }
             continue;
         }
+        if let Some(mut style) = statement
+            .strip_prefix("style")
+            .and_then(|s| s.strip_prefix([' ', '\t']))
+        {
+            if style.starts_with(char::is_whitespace) {
+                return Err(RenderError::Unsupported);
+            }
+            let id = node_id(&mut style)?;
+            if matches!(id, "graph" | "flowchart" | "interpolate" | "href" | "call") {
+                return Err(RenderError::Unsupported);
+            }
+            // Mermaid resolves generated edge IDs before introducing a node. Parallel
+            // edges for the same ordered pair are numbered 0, 2, 3, ...
+            if id.starts_with("L_") {
+                for (index, edge) in graph.edges.iter().enumerate() {
+                    let from = &graph.nodes[edge.from].id;
+                    let to = &graph.nodes[edge.to].id;
+                    let prior = graph.edges[..index]
+                        .iter()
+                        .filter(|e| e.from == edge.from && e.to == edge.to)
+                        .count();
+                    let counter = if prior == 0 { 0 } else { prior + 1 };
+                    if id == format!("L_{from}_{to}_{counter}") {
+                        return Err(RenderError::Unsupported);
+                    }
+                }
+            }
+            graph.node(id)?;
+            if !style.starts_with([' ', '\t']) {
+                return Err(RenderError::Unsupported);
+            }
+            // The terminal theme owns colors. Consume only fully recognized declarations.
+            for property in style.split(',') {
+                let (name, value) = property.split_once(':').ok_or(RenderError::Unsupported)?;
+                let hex = value
+                    .trim()
+                    .strip_prefix('#')
+                    .ok_or(RenderError::Unsupported)?;
+                if !matches!(name.trim(), "fill" | "stroke" | "color")
+                    || !matches!(hex.len(), 3 | 4 | 6 | 8)
+                    || !hex.bytes().all(|b| b.is_ascii_hexdigit())
+                {
+                    return Err(RenderError::Unsupported);
+                }
+            }
+            continue;
+        }
         let mut rest = statement;
         let mut from = nodes(&mut rest, &mut graph, block)?;
         while !rest.trim_start().is_empty() {
@@ -110,8 +157,7 @@ pub(super) fn parse(header: &str, body: &[&str]) -> Result<Graph, RenderError> {
                 rest = after.trim_start();
                 if let Some(after) = rest.strip_prefix('|') {
                     let (text, remaining) = delimited_label(after, "|")?;
-                    label = flowchart_label(text)?.to_owned();
-                    check_label(&label)?;
+                    label = multiline_label(text)?;
                     rest = remaining;
                 }
                 (source, target, dashed)
@@ -132,8 +178,7 @@ pub(super) fn parse(header: &str, body: &[&str]) -> Result<Graph, RenderError> {
                 rest = remaining
                     .strip_prefix('>')
                     .ok_or(RenderError::Unsupported)?;
-                label = flowchart_label(text.trim())?.to_owned();
-                check_label(&label)?;
+                label = multiline_label(text.trim())?;
                 ('─', '◄', dashed)
             };
             let to = nodes(&mut rest, &mut graph, block)?;
@@ -184,7 +229,7 @@ fn nodes(
     Ok(nodes)
 }
 
-fn node(rest: &mut &str, graph: &mut Graph, block: Option<usize>) -> Result<usize, RenderError> {
+fn node_id<'a>(rest: &mut &'a str) -> Result<&'a str, RenderError> {
     let id = identifier(rest)?;
     // Reserved constructs must not be interpreted as ordinary node declarations.
     if matches!(
@@ -193,6 +238,11 @@ fn node(rest: &mut &str, graph: &mut Graph, block: Option<usize>) -> Result<usiz
     ) {
         return Err(RenderError::Unsupported);
     }
+    Ok(id)
+}
+
+fn node(rest: &mut &str, graph: &mut Graph, block: Option<usize>) -> Result<usize, RenderError> {
+    let id = node_id(rest)?;
     // Longer shape delimiters must not become punctuation inside a simpler node.
     if ["[(", "[[", "[/", "[\\", "{{"]
         .iter()
@@ -217,16 +267,7 @@ fn node(rest: &mut &str, graph: &mut Graph, block: Option<usize>) -> Result<usiz
     }
     if let Some((open, close, shape)) = declaration {
         let (label, remaining) = delimited_label(&rest[open.len()..], close)?;
-        let label = flowchart_label(label)?
-            .replace("<br>", "\n")
-            .replace("<br/>", "\n")
-            .replace("<br />", "\n");
-        if label.trim().is_empty() {
-            return Err(RenderError::Unsupported);
-        }
-        for line in label.split('\n').filter(|line| !line.is_empty()) {
-            check_label(line)?;
-        }
+        let label = multiline_label(label)?;
         *rest = remaining;
         let node = &mut graph.nodes[index];
         if node.declared && (node.label != label || node.shape != shape) {
@@ -237,6 +278,25 @@ fn node(rest: &mut &str, graph: &mut Graph, block: Option<usize>) -> Result<usiz
         node.declared = true;
     }
     Ok(index)
+}
+
+fn multiline_label(label: &str) -> Result<String, RenderError> {
+    let label = flowchart_label(label)?
+        .replace("<br>", "\n")
+        .replace("<br/>", "\n")
+        .replace("<br />", "\n");
+    if label.trim().is_empty() {
+        return Err(RenderError::Unsupported);
+    }
+    // Blank lines reserve space but must not paint spaces over an edge connector.
+    let lines = label
+        .split('\n')
+        .map(|line| {
+            check_label_content(line)?;
+            Ok(if line.trim().is_empty() { "" } else { line })
+        })
+        .collect::<Result<Vec<_>, RenderError>>()?;
+    Ok(lines.join("\n"))
 }
 
 fn flowchart_label(label: &str) -> Result<&str, RenderError> {
@@ -259,13 +319,19 @@ fn flowchart_label(label: &str) -> Result<&str, RenderError> {
 }
 
 pub(super) fn check_label(label: &str) -> Result<(), RenderError> {
+    if label.trim().is_empty() {
+        return Err(RenderError::Unsupported);
+    }
+    check_label_content(label)
+}
+
+fn check_label_content(label: &str) -> Result<(), RenderError> {
     // Markup needs deliberate decoding/layout; printable comparison operators are plain text.
     let markup = label.match_indices('<').any(|(index, _)| {
         let after = &label[index + 1..];
         after.starts_with(|ch: char| ch.is_ascii_alphabetic() || matches!(ch, '/' | '!' | '?'))
     });
     if markup
-        || label.trim().is_empty()
         || label.chars().any(|ch| {
             ch.is_control()
                 || matches!(ch, '┌' | '┐' | '└' | '┘' | '├' | '┤' | '╪' | '◄')

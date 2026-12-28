@@ -18,6 +18,7 @@ use codex_app_server_protocol::ClientRequest;
 use codex_app_server_protocol::DeprecationNoticeNotification;
 use codex_app_server_protocol::DynamicToolFunctionSpec;
 use codex_app_server_protocol::DynamicToolSpec;
+use codex_app_server_protocol::FunctionCallOutputKind;
 use codex_app_server_protocol::JSONRPCError;
 use codex_app_server_protocol::JSONRPCMessage;
 use codex_app_server_protocol::JSONRPCResponse;
@@ -53,13 +54,14 @@ use codex_app_server_protocol::ThreadStartedNotification;
 use codex_app_server_protocol::ThreadStatus;
 use codex_app_server_protocol::ThreadStatusChangedNotification;
 use codex_app_server_protocol::ThreadTurnsListParams;
-use codex_app_server_protocol::ThreadTurnsListResponse;
 use codex_app_server_protocol::ThreadUnsubscribeParams;
 use codex_app_server_protocol::ThreadUnsubscribeResponse;
 use codex_app_server_protocol::TurnItemsView;
 use codex_app_server_protocol::TurnStartParams;
 use codex_app_server_protocol::TurnStartResponse;
 use codex_app_server_protocol::TurnStatus;
+use codex_app_server_protocol::TurnToolOutput;
+use codex_app_server_protocol::TurnsPage;
 use codex_app_server_protocol::UserInput;
 use codex_config::types::AuthCredentialsStoreMode;
 use codex_core::config::ConfigBuilder;
@@ -74,6 +76,7 @@ use codex_protocol::config_types::Settings;
 use codex_protocol::items::TurnItem as CoreTurnItem;
 use codex_protocol::items::UserMessageItem;
 use codex_protocol::models::ContentItem;
+use codex_protocol::models::FunctionCallOutputBody;
 use codex_protocol::models::ResponseItem;
 use codex_protocol::openai_models::ReasoningEffort;
 use codex_protocol::protocol::EventMsg;
@@ -616,6 +619,168 @@ async fn assert_thread_fork_preserves_persisted_approvals_reviewer(
         );
     }
 
+    Ok(())
+}
+
+const HEARTBEAT: &str = "<heartbeat>
+  <automation_id>daily</automation_id>
+  <current_time_iso>2026-12-14T12:00:00Z</current_time_iso>
+  <instructions>
+Check the build.
+  </instructions>
+</heartbeat>
+";
+
+#[test_case(FunctionCallOutputKind::Delegation, "Check the build.", Some("Check the build."); "delegation")]
+#[test_case(FunctionCallOutputKind::Automation, HEARTBEAT, Some("Check the build."); "heartbeat")]
+#[test_case(FunctionCallOutputKind::Automation, "Check the build.", None; "unrecognized automation")]
+#[test_case(FunctionCallOutputKind::ToolResult, HEARTBEAT, None; "tool result")]
+#[tokio::test]
+async fn paginated_thread_fork_previews_only_retained_prompts(
+    kind: FunctionCallOutputKind,
+    output: &str,
+    expected_preview: Option<&str>,
+) -> Result<()> {
+    let server = create_mock_responses_server_repeating_assistant("Done").await;
+    let codex_home = TempDir::new()?;
+    MockResponsesConfig::new(&server.uri()).write(codex_home.path())?;
+    let mut mcp = TestAppServer::builder()
+        .with_codex_home(codex_home.path())
+        .build_initialized()
+        .await?;
+    let ThreadStartResponse { thread, .. } = mcp
+        .start_thread(ThreadStartParams {
+            use_search_mcp: None,
+            model: None,
+            model_provider: None,
+            allow_provider_model_fallback: false,
+            service_tier: None,
+            cwd: None,
+            runtime_workspace_roots: None,
+            approval_policy: None,
+            approvals_reviewer: None,
+            sandbox: None,
+            permissions: None,
+            config: None,
+            service_name: None,
+            base_instructions: None,
+            developer_instructions: None,
+            personality: None,
+            multi_agent_mode: None,
+            ephemeral: None,
+            history_mode: Some(ThreadHistoryMode::Paginated),
+            session_start_source: None,
+            thread_source: None,
+            project_id: None,
+            daybreak_enabled: None,
+            daybreak_program_propagation_enrolled: None,
+            environments: None,
+            isolated_dynamic_tools: false,
+            dynamic_tools: None,
+            selected_capability_roots: None,
+            mock_experimental_field: None,
+            experimental_raw_events: false,
+        })
+        .await?;
+    let completed = timeout(
+        DEFAULT_READ_TIMEOUT,
+        mcp.start_turn_and_wait_for_completion(TurnStartParams {
+            thread_id: thread.id.clone(),
+            disabled_plugin_ids: None,
+            client_user_message_id: None,
+            input: Vec::new(),
+            turn_trigger: None,
+            parent_turn_id: None,
+            root_turn_id: None,
+            tool_output: Some(Box::new(TurnToolOutput {
+                name: "assign".to_string(),
+                namespace: Some("tasks".to_string()),
+                output: FunctionCallOutputBody::Text(output.to_string()),
+                kind: Some(kind),
+                retain: true,
+            })),
+            responsesapi_client_metadata: None,
+            responsesapi_client_metadata_patch: None,
+            additional_context: None,
+            environments: None,
+            cwd: None,
+            runtime_workspace_roots: None,
+            approval_policy: None,
+            approvals_reviewer: None,
+            sandbox_policy: None,
+            permissions: None,
+            model: None,
+            service_tier: None,
+            service_tier_for_turn: None,
+            effort: None,
+            summary: None,
+            personality: None,
+            output_schema: None,
+            collaboration_mode: None,
+            multi_agent_mode: None,
+            cyber_access_program: None,
+        }),
+    )
+    .await??;
+
+    let fork_params = |last_turn_id, before_turn_id| ThreadForkParams {
+        use_search_mcp: None,
+        thread_id: thread.id.clone(),
+        experimental_prediction_mode: false,
+        experimental_disable_prediction_mcp: false,
+        last_turn_id,
+        before_turn_id,
+        path: None,
+        model: None,
+        model_provider: None,
+        service_tier: None,
+        cwd: None,
+        runtime_workspace_roots: None,
+        approval_policy: None,
+        approvals_reviewer: None,
+        sandbox: None,
+        permissions: None,
+        config: None,
+        base_instructions: None,
+        developer_instructions: None,
+        ephemeral: false,
+        attach_to_source: false,
+        thread_source: None,
+        exclude_turns: true,
+        defer_goal_continuation: false,
+    };
+    let fork: ThreadForkResponse = mcp
+        .request(|request_id| ClientRequest::ThreadFork {
+            request_id,
+            params: fork_params(
+                Some(completed.turn.id.clone()),
+                /*before_turn_id*/ None,
+            ),
+        })
+        .await?;
+    assert_eq!(fork.thread.preview, expected_preview.unwrap_or_default());
+    let listed = list_threads(&mut mcp).await?;
+    let listed_preview = |id: &str| {
+        listed
+            .data
+            .iter()
+            .find(|thread| thread.id == id)
+            .map(|thread| thread.preview.as_str())
+    };
+    // A fork can be listed with an empty preview even when the source is omitted.
+    assert_eq!(listed_preview(&thread.id), expected_preview);
+    assert_eq!(
+        listed_preview(&fork.thread.id),
+        Some(fork.thread.preview.as_str())
+    );
+
+    let before: ThreadForkResponse = mcp
+        .request(|request_id| ClientRequest::ThreadFork {
+            request_id,
+            params: fork_params(/*last_turn_id*/ None, Some(completed.turn.id)),
+        })
+        .await?;
+    assert_eq!(before.thread.preview, "");
     Ok(())
 }
 
@@ -1329,6 +1494,7 @@ async fn thread_fork_can_cut_before_unfinished_stored_turn() -> Result<()> {
         &RolloutItem::EventMsg(EventMsg::TurnStarted(TurnStartedEvent {
             turn_attribution: None,
             turn_id: unfinished_turn_id.to_string(),
+            client_turn_id: None,
             root_turn_id: None,
             trace_id: None,
             started_at: None,
@@ -1470,15 +1636,8 @@ async fn thread_fork_can_exclude_turns_and_skip_restored_token_usage() -> Result
     assert_eq!(thread.preview, "Saved user message");
     assert!(thread.turns.is_empty());
 
-    let note = timeout(
-        DEFAULT_READ_TIMEOUT,
-        mcp.read_stream_until_notification_message("thread/tokenUsage/updated"),
-    )
-    .await;
-    assert!(
-        note.is_err(),
-        "excludeTurns=true should not replay token usage"
-    );
+    mcp.assert_no_notification("thread/tokenUsage/updated", DEFAULT_READ_TIMEOUT)
+        .await?;
 
     Ok(())
 }
@@ -1609,6 +1768,7 @@ async fn thread_fork_creates_reference_backed_paginated_thread() -> Result<()> {
         RolloutItem::EventMsg(EventMsg::TurnStarted(TurnStartedEvent {
             turn_attribution: None,
             turn_id: "turn-1".to_string(),
+            client_turn_id: None,
             root_turn_id: None,
             trace_id: None,
             started_at: Some(10),
@@ -1618,6 +1778,7 @@ async fn thread_fork_creates_reference_backed_paginated_thread() -> Result<()> {
         RolloutItem::EventMsg(EventMsg::TurnComplete(TurnCompleteEvent {
             root_turn_id: None,
             turn_id: "turn-1".to_string(),
+            client_turn_id: None,
             last_agent_message: None,
             error: None,
             started_at: Some(10),
@@ -1786,14 +1947,8 @@ async fn thread_fork_creates_reference_backed_paginated_thread() -> Result<()> {
             },
         })
         .await?;
-    assert!(
-        timeout(
-            std::time::Duration::from_millis(250),
-            mcp.read_stream_until_notification_message("thread/closed"),
-        )
-        .await
-        .is_err()
-    );
+    mcp.assert_no_notification("thread/closed", std::time::Duration::from_millis(250))
+        .await?;
     Ok(())
 }
 
@@ -1935,7 +2090,7 @@ async fn thread_fork_freezes_active_paginated_turn_as_interrupted(
     let codex_home = TempDir::new()?;
     let config = MockResponsesConfig::new(&server.uri());
     let (config, expected_marker_role, thread_source) = match multi_agent_version {
-        MultiAgentVersion::V2 => (
+        MultiAgentVersion::V2 | MultiAgentVersion::V3 => (
             config.enable_feature(Feature::MultiAgentV2),
             "developer",
             Some(ThreadSource::Subagent),
@@ -1992,6 +2147,7 @@ async fn thread_fork_freezes_active_paginated_turn_as_interrupted(
         &RolloutItem::EventMsg(EventMsg::TurnStarted(TurnStartedEvent {
             turn_attribution: None,
             turn_id: "active-turn".to_string(),
+            client_turn_id: None,
             root_turn_id: Some("causal-root".to_string()),
             trace_id: None,
             started_at: Some(10),
@@ -2080,7 +2236,7 @@ async fn thread_fork_freezes_active_paginated_turn_as_interrupted(
         [
             RolloutLine { item: RolloutItem::SessionMeta(_), .. },
             RolloutLine {
-                item: RolloutItem::EventMsg(EventMsg::ThreadSettingsApplied(_)),
+                item: RolloutItem::EventMsg { event: EventMsg::ThreadSettingsApplied(_), .. },
                 ..
             },
             RolloutLine {
@@ -2088,7 +2244,7 @@ async fn thread_fork_freezes_active_paginated_turn_as_interrupted(
                 ..
             },
             RolloutLine {
-                item: RolloutItem::EventMsg(EventMsg::TurnAborted(aborted)),
+                item: RolloutItem::EventMsg { event: EventMsg::TurnAborted(aborted), .. },
                 ..
             },
         ] if matches!(
@@ -2109,6 +2265,7 @@ async fn thread_fork_freezes_active_paginated_turn_as_interrupted(
         &RolloutItem::EventMsg(EventMsg::TurnComplete(TurnCompleteEvent {
             root_turn_id: None,
             turn_id: "active-turn".to_string(),
+            client_turn_id: None,
             last_agent_message: None,
             error: None,
             started_at: Some(10),
@@ -2166,11 +2323,12 @@ async fn thread_fork_freezes_active_paginated_turn_as_interrupted(
         })
     }));
 
-    let ThreadTurnsListResponse { data: turns, .. } = mcp
+    let TurnsPage { data: turns, .. } = mcp
         .request(|request_id| ClientRequest::ThreadTurnsList {
             request_id,
             params: ThreadTurnsListParams {
                 thread_id: forked_thread_id.clone(),
+                defer_images: false,
                 cursor: None,
                 limit: None,
                 sort_direction: None,
@@ -2221,11 +2379,12 @@ async fn thread_fork_freezes_active_paginated_turn_as_interrupted(
     assert_eq!(search.data.len(), 1);
     assert_eq!(search.data[0].item_id, "before-fork");
     assert!(search.next_cursor.is_none());
-    let searched_turns: ThreadTurnsListResponse = mcp
+    let searched_turns: TurnsPage = mcp
         .request(|request_id| ClientRequest::ThreadTurnsList {
             request_id,
             params: ThreadTurnsListParams {
                 thread_id: forked_thread_id.clone(),
+                defer_images: false,
                 cursor: Some(search.data[0].turn_cursor.clone()),
                 limit: Some(1),
                 sort_direction: None,
@@ -2248,13 +2407,14 @@ async fn thread_fork_freezes_active_paginated_turn_as_interrupted(
             },
         })
         .await?;
-    let ThreadTurnsListResponse {
+    let TurnsPage {
         data: nested_turns, ..
     } = mcp
         .request(|request_id| ClientRequest::ThreadTurnsList {
             request_id,
             params: ThreadTurnsListParams {
                 thread_id: nested_fork.id,
+                defer_images: false,
                 cursor: None,
                 limit: None,
                 sort_direction: None,
@@ -2449,6 +2609,8 @@ async fn thread_fork_surfaces_cloud_config_bundle_load_errors() -> Result<()> {
     let refresh_token_url = format!("{}/oauth/token", server.uri());
     let mut mcp = TestAppServer::builder()
         .with_codex_home(codex_home.path())
+        // Startup falls back to defaults after the 401 and ignores config.toml.
+        .with_args(&["-c", &format!("chatgpt_base_url={chatgpt_base_url:?}")])
         .without_auto_env()
         .with_env_overrides(&[
             ("OPENAI_API_KEY", None),
@@ -2901,6 +3063,7 @@ async fn inheriting_fork_preserves_parent_config(history_mode: ThreadHistoryMode
                 name: "parent_tool".into(),
                 description: "The parent's client-provided tool description.".into(),
                 input_schema: json!({"type": "object", "properties": {}}),
+                output_schema: None,
                 defer_loading: false,
             })]),
             ..Default::default()

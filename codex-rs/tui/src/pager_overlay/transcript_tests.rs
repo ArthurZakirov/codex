@@ -21,7 +21,7 @@ impl HistoryCell for TestCell {
 }
 
 fn default_pager_keymap() -> PagerKeymap {
-    crate::keymap::RuntimeKeymap::defaults().pager
+    crate::keymap::RuntimeKeymap::defaults().pager.clone()
 }
 
 fn transcript_overlay(cells: Vec<Arc<dyn HistoryCell>>) -> TranscriptOverlay {
@@ -76,6 +76,16 @@ async fn select_enter_closes_and_remapped_action_marks_in_the_inline_overlay() -
     assert!(find.view.is_search_editing());
     assert!(!find.view.is_select_mode());
 
+    let mut custom = transcript_overlay(cells());
+    let config = serde_json::from_value(serde_json::json!({
+        "pager": {"find": "shift-y"}
+    }))?;
+    custom.set_keymap_bindings(&crate::keymap::RuntimeKeymap::from_config(&config).unwrap());
+    custom.render(area, &mut Buffer::empty(area));
+    custom.begin_select_mode();
+    custom.handle_event(&mut tui, TuiEvent::Key(KeyCode::Char('Y').into()))?;
+    assert!(custom.view.is_search_editing());
+
     let mut enter = transcript_overlay(cells());
     let mut pager_find = keymap.clone();
     pager_find.pager.find = vec![crate::key_hint::KeyBinding::from_event(
@@ -107,6 +117,32 @@ async fn select_enter_closes_and_remapped_action_marks_in_the_inline_overlay() -
     assert!(ordinary.is_done());
 
     Ok(())
+}
+
+#[test]
+fn copy_notice_completes_without_a_selection_and_ignores_stale_results() {
+    use crate::clipboard_copy::CopyStatus;
+    let mut overlay = transcript_overlay(Vec::new());
+    let area = Rect::new(0, 0, 48, 8);
+    let status = Rect::new(0, 4, 48, 1);
+    let mut buffer = Buffer::empty(area);
+    overlay.show_copy_notice(Ok(CopyStatus::Pending(7)));
+    overlay.finish_pending_copy(&(6, Err("stale".into())));
+    overlay.render(area, &mut buffer);
+    let pending = buffer_to_text(&buffer, status);
+    overlay.finish_pending_copy(&(7, Err("clipboard unavailable".into())));
+    overlay.render(area, &mut buffer);
+    let failure = buffer_to_text(&buffer, status);
+    overlay.show_copy_notice(Ok(CopyStatus::Pending(8)));
+    overlay.finish_pending_copy(&(8, Ok(CopyStatus::Confirmed)));
+    overlay.render(area, &mut buffer);
+    let success = buffer_to_text(&buffer, status);
+    insta::assert_snapshot!(format!("{pending}{failure}{success}"), @"
+    Copying selection…
+    Copy failed: clipboard unavailable
+    Copied selection to clipboard
+    ");
+    assert!(!overlay.is_done());
 }
 
 #[test]
@@ -202,6 +238,18 @@ async fn activity_hint_uses_the_configured_pager_jump_binding() -> Result<()> {
             .parts();
         overlay.handle_event(&mut tui, TuiEvent::Key(KeyEvent::new(code, modifiers)))?;
         assert_eq!(overlay.is_scrolled_to_bottom(), binding.is_some());
+
+        // The resume picker forwards wheel input without drawing after the jump.
+        overlay.handle_event(
+            &mut tui,
+            TuiEvent::Mouse(crossterm::event::MouseEvent {
+                kind: crossterm::event::MouseEventKind::ScrollUp,
+                column: 0,
+                row: 0,
+                modifiers: KeyModifiers::NONE,
+            }),
+        )?;
+        assert!(!overlay.is_scrolled_to_bottom());
     }
     assert_snapshot!(snapshots.join("\n"), @"
     default: New activity · end latest
@@ -432,6 +480,65 @@ fn jump_top_requests_older_history_from_the_bottom() {
         KeyCode::PageUp,
         crossterm::event::KeyModifiers::NONE,
     )));
+}
+
+#[tokio::test]
+async fn paged_yank_copies_once_unless_canceled_or_failed() -> Result<()> {
+    use crate::clipboard_copy::worker::PasteSource;
+
+    enum Page {
+        Ready,
+        Canceled(KeyCode),
+        Failed,
+    }
+    for page in [
+        Page::Ready,
+        Page::Canceled(KeyCode::Esc),
+        Page::Canceled(KeyCode::Char('l')),
+        Page::Failed,
+    ] {
+        let mut tui = crate::tui::test_support::make_test_tui()?;
+        let mut overlay = transcript_overlay(vec![Arc::new(TestCell {
+            lines: vec!["newer".into()],
+        })]);
+        let area = Rect::new(
+            /*x*/ 0, /*y*/ 0, /*width*/ 50, /*height*/ 8,
+        );
+        overlay.set_history_state(TranscriptHistoryState::Partial);
+        overlay.render(area, &mut Buffer::empty(area));
+        overlay.begin_select_mode();
+        for key in ['y', 'g'] {
+            overlay.handle_event(&mut tui, TuiEvent::Key(KeyCode::Char(key).into()))?;
+        }
+        assert_eq!(
+            overlay.history_state(),
+            TranscriptHistoryState::LoadingBeginning
+        );
+        match page {
+            Page::Failed => {
+                overlay.set_history_state(TranscriptHistoryState::Failed);
+            }
+            Page::Canceled(code) => {
+                if code == KeyCode::Esc {
+                    overlay.cancel_pending_jump();
+                }
+                overlay.handle_event(&mut tui, TuiEvent::Key(code.into()))?;
+            }
+            Page::Ready => {}
+        }
+        assert!(overlay.is_select_mode());
+        overlay.prepend(vec![Arc::new(TestCell {
+            lines: vec!["older".into()],
+        })]);
+        overlay.finish_history_page(&mut tui, TranscriptHistoryState::Complete);
+        let expected = if matches!(page, Page::Ready) {
+            "older\nnewer"
+        } else {
+            ""
+        };
+        assert_eq!(tui.clipboard.copied_text(PasteSource::Clipboard), expected);
+    }
+    Ok(())
 }
 
 #[tokio::test]
@@ -686,7 +793,7 @@ fn transcript_overlay_live_tail_preserves_semantic_web_links() {
 }
 
 #[test]
-fn transcript_overlay_sync_live_tail_is_noop_for_identical_key() {
+fn transcript_overlay_reuses_identical_live_keys_only_when_cacheable() {
     let mut overlay = transcript_overlay(vec![Arc::new(TestCell {
         lines: vec![Line::from("alpha")],
     })]);
@@ -709,6 +816,23 @@ fn transcript_overlay_sync_live_tail_is_noop_for_identical_key() {
     });
 
     assert_eq!(calls.get(), 1);
+
+    let area = Rect::new(
+        /*x*/ 0, /*y*/ 0, /*width*/ 40, /*height*/ 10,
+    );
+    let up = TuiEvent::Key(KeyCode::Up.into());
+    overlay.render(area, &mut Buffer::empty(area));
+    assert!(overlay.can_scroll_without_refresh(&up, Some(key)));
+
+    let mutable = ActiveCellTranscriptKey {
+        cacheable: false,
+        ..key
+    };
+    overlay.sync_live_tail(area.width, Some(mutable), |_| {
+        Some(vec![HyperlinkLine::from("changing tail")])
+    });
+    overlay.render(area, &mut Buffer::empty(area));
+    assert!(!overlay.can_scroll_without_refresh(&up, Some(mutable)));
 }
 
 #[test]
@@ -989,4 +1113,43 @@ async fn navigation_supersedes_home_before_and_after_the_first_draw() {
             );
         }
     }
+}
+
+#[tokio::test]
+async fn thread_links_return_navigation_to_the_overlay_owner() -> Result<()> {
+    use crossterm::event::MouseButton;
+    use crossterm::event::MouseEvent;
+    use crossterm::event::MouseEventKind;
+
+    let mut tui = crate::tui::test_support::make_test_tui()?;
+    let id = codex_protocol::ThreadId::new();
+    let lines = crate::markdown_render::render_markdown_lines_with_width_and_cwd(
+        &format!("[other thread](codex://threads/{id})"),
+        /*width*/ None,
+        /*cwd*/ None,
+    );
+    let mut overlay = transcript_overlay(vec![Arc::new(
+        history_cell::AgentMessageCell::new_hyperlink_lines(lines, /*is_first_line*/ true),
+    )]);
+    let area = Rect::new(
+        /*x*/ 0, /*y*/ 0, /*width*/ 90, /*height*/ 12,
+    );
+    overlay.render(area, &mut Buffer::empty(area));
+    for kind in [
+        MouseEventKind::Down(MouseButton::Left),
+        MouseEventKind::Up(MouseButton::Left),
+    ] {
+        overlay.handle_event(
+            &mut tui,
+            TuiEvent::Mouse(MouseEvent {
+                kind,
+                column: 4,
+                row: 1,
+                modifiers: KeyModifiers::NONE,
+            }),
+        )?;
+        overlay.render(area, &mut Buffer::empty(area));
+    }
+    assert_eq!(overlay.pending_thread_link.take(), Some(id));
+    Ok(())
 }

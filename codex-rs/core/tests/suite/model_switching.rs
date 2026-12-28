@@ -34,11 +34,11 @@ use codex_protocol::openai_models::TruncationPolicyConfig;
 use codex_protocol::openai_models::default_input_modalities;
 use codex_protocol::protocol::AskForApproval;
 use codex_protocol::protocol::EventMsg;
-use codex_protocol::protocol::Op;
 use codex_protocol::protocol::ThreadSettingsOverrides;
 use codex_protocol::request_user_input::RequestUserInputAnswer;
 use codex_protocol::request_user_input::RequestUserInputResponse;
 use codex_protocol::user_input::UserInput;
+use core_test_support::AnswerPrompt;
 use core_test_support::responses::ev_assistant_message;
 use core_test_support::responses::ev_completed;
 use core_test_support::responses::ev_completed_with_tokens;
@@ -124,6 +124,8 @@ fn test_model_info(
         supported_in_api: true,
         input_modalities,
         supports_search_tool: false,
+        deferred_message_user_tools: false,
+        defer_environment_context: false,
         supports_experimental_context: false,
         use_responses_lite: false,
         supports_reasoning_effort_updates: false,
@@ -136,6 +138,9 @@ fn test_model_info(
         multi_agent_version: None,
         multi_agent_reasoning_effort: None,
         multi_agent_tools_in_code_mode: None,
+        code_mode_all_tools_schema: None,
+        compress_skill_paths: None,
+        pathless_host_skills: None,
         priority: 1,
         additional_speed_tiers: Vec::new(),
         service_tiers: Vec::new(),
@@ -143,6 +148,9 @@ fn test_model_info(
         available_access_programs: None,
         upgrade: None,
         model_messages: None,
+        skill_catalog_layout: None,
+        defer_skill_tools: None,
+        short_skill_tool_descriptions: None,
         include_skills_usage_instructions: false,
         include_plugin_usage_instructions: false,
         include_apps_usage_instructions: false,
@@ -153,7 +161,6 @@ fn test_model_info(
         availability_nux: None,
         apply_patch_tool_type: None,
         web_search_tool_type: Default::default(),
-        web_search_provider: None,
         truncation_policy: TruncationPolicyConfig::bytes(/*limit*/ 10_000),
         supports_image_detail_original: false,
         context_window: Some(272_000),
@@ -413,7 +420,7 @@ async fn model_change_respects_personality_opt_out_updates(
                 .expect("test model should have instruction metadata")
                 .instructions_template = Some(
                 "Catalog instructions.\n# Personality\nCatalog style.\n# Rules\nKeep the rules."
-                    .to_string(),
+                    .into(),
             );
         })
         .with_model("gpt-5.5")
@@ -548,9 +555,9 @@ async fn settings_update_during_active_turn_applies_to_next_turn_only() -> Resul
     .await?;
 
     test.codex
-        .submit(Op::UserInputAnswer {
-            id: request.turn_id,
-            response: RequestUserInputResponse {
+        .answer_question(
+            &request,
+            RequestUserInputResponse {
                 answers: HashMap::from([(
                     "continue".to_string(),
                     RequestUserInputAnswer {
@@ -558,7 +565,7 @@ async fn settings_update_during_active_turn_applies_to_next_turn_only() -> Resul
                     },
                 )]),
             },
-        })
+        )
         .await?;
     wait_for_event(&test.codex, |event| {
         matches!(event, EventMsg::TurnComplete(_))
@@ -906,7 +913,7 @@ async fn model_change_projects_media_without_changing_live_or_replayed_history(
             vec![
                 UserInput::Image {
                     image: ImageReference::Inline {
-                        image_url: image_url.clone(),
+                        image_url: Arc::from(image_url.as_str()),
                     },
                     detail: None,
                 },
@@ -1272,6 +1279,8 @@ async fn model_switch_to_smaller_model_updates_token_context_window() -> Result<
         supported_in_api: true,
         input_modalities: default_input_modalities(),
         supports_search_tool: false,
+        deferred_message_user_tools: false,
+        defer_environment_context: false,
         supports_experimental_context: false,
         use_responses_lite: false,
         supports_reasoning_effort_updates: false,
@@ -1284,6 +1293,9 @@ async fn model_switch_to_smaller_model_updates_token_context_window() -> Result<
         multi_agent_version: None,
         multi_agent_reasoning_effort: None,
         multi_agent_tools_in_code_mode: None,
+        code_mode_all_tools_schema: None,
+        compress_skill_paths: None,
+        pathless_host_skills: None,
         priority: 1,
         additional_speed_tiers: Vec::new(),
         service_tiers: Vec::new(),
@@ -1291,6 +1303,9 @@ async fn model_switch_to_smaller_model_updates_token_context_window() -> Result<
         available_access_programs: None,
         upgrade: None,
         model_messages: None,
+        skill_catalog_layout: None,
+        defer_skill_tools: None,
+        short_skill_tool_descriptions: None,
         include_skills_usage_instructions: false,
         include_plugin_usage_instructions: false,
         include_apps_usage_instructions: false,
@@ -1301,7 +1316,6 @@ async fn model_switch_to_smaller_model_updates_token_context_window() -> Result<
         availability_nux: None,
         apply_patch_tool_type: None,
         web_search_tool_type: Default::default(),
-        web_search_provider: None,
         truncation_policy: TruncationPolicyConfig::bytes(/*limit*/ 10_000),
         supports_image_detail_original: false,
         context_window: Some(large_context_window),

@@ -1,16 +1,21 @@
 use crate::certs::ManagedMitmCa;
 use crate::config::NetworkMitmCaConfig;
 use crate::config::NetworkMode;
+use crate::connect_policy::DialPolicy;
+use crate::jwt_grant::ResolvedJwt;
 use crate::mitm_hook::HookEvaluation;
+use crate::mitm_hook::JwtHookBinding;
 use crate::mitm_hook::MitmHookActions;
+use crate::network_policy::NetworkPolicyDecider;
+use crate::network_policy::NetworkPolicyRequest;
 use crate::policy::normalize_host;
 use crate::reasons::REASON_METHOD_NOT_ALLOWED;
 use crate::reasons::REASON_MITM_HOOK_DENIED;
+use crate::request_disconnect::NetworkRequestDisconnect;
 use crate::responses::blocked_text_response;
 use crate::responses::text_response;
 use crate::runtime::HostAuthorization;
 use crate::runtime::HostBlockDecision;
-use crate::runtime::HostBlockReason;
 use crate::state::BlockedRequest;
 use crate::state::BlockedRequestArgs;
 use crate::state::NetworkProxyState;
@@ -27,6 +32,7 @@ use rama_core::extensions::ExtensionsMut;
 use rama_core::extensions::ExtensionsRef;
 use rama_core::futures::stream::Stream as FuturesStream;
 use rama_core::rt::Executor;
+use rama_core::service::MirrorService;
 use rama_core::service::service_fn;
 use rama_core::stream::Stream;
 use rama_http::Body;
@@ -37,11 +43,15 @@ use rama_http::Request;
 use rama_http::Response;
 use rama_http::StatusCode;
 use rama_http::Uri;
+use rama_http::header::AUTHORIZATION;
 use rama_http::header::HOST;
+use rama_http::headers::Connection;
+use rama_http::headers::HeaderMapExt as _;
 use rama_http::layer::remove_header::RemoveRequestHeaderLayer;
 use rama_http::layer::remove_header::RemoveResponseHeaderLayer;
 use rama_http::uri::Scheme;
 use rama_http_backend::server::HttpServer;
+use rama_net::address::HostWithPort;
 use rama_net::proxy::ProxyTarget;
 use rama_net::stream::SocketInfo;
 use rama_tls_rustls::dep::rustls;
@@ -51,12 +61,16 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::task::Context as TaskContext;
 use std::task::Poll;
+use std::time::Duration;
+use std::time::Instant;
+use tokio::sync::Semaphore;
 use tracing::info;
 use tracing::warn;
 
 /// State needed to terminate a CONNECT tunnel and enforce policy on inner HTTPS requests.
 pub struct MitmState {
     ca: Arc<ManagedMitmCa>,
+    review_handshakes: Semaphore,
     allow_upstream_proxy: bool,
     upstream_tls_root_store: Arc<rustls::RootCertStore>,
     inspect: bool,
@@ -72,10 +86,14 @@ pub(crate) struct MitmUpstreamConfig {
 struct MitmPolicyContext {
     target_host: String,
     target_port: u16,
+    tunnel_authorization: HostAuthorization,
     scheme: Scheme,
     mode: NetworkMode,
     app_state: Arc<NetworkProxyState>,
 }
+
+#[derive(Clone, Debug)]
+struct HopByHopAuthority;
 
 impl MitmPolicyContext {
     async fn deny_hook(&self, method: &str, client: Option<String>) -> Response {
@@ -101,6 +119,31 @@ impl MitmPolicyContext {
     }
 
     fn placeholders_match(&self, req: &Request, actions: &MitmHookActions) -> bool {
+        if let Some(binding) = &actions.jwt {
+            let authority =
+                authority_header_value(&self.target_host, self.target_port, &self.scheme);
+            let explicit = format!("{authority}:443");
+            let matches_origin = |value: &str| {
+                value.eq_ignore_ascii_case(&authority)
+                    || (self.target_port == 443 && value.eq_ignore_ascii_case(&explicit))
+            };
+            let mut hosts = req.headers().get_all(HOST).iter();
+            return self.scheme == Scheme::HTTPS
+                && req.extensions().get::<HopByHopAuthority>().is_none()
+                && req
+                    .uri()
+                    .scheme()
+                    .is_none_or(|scheme| scheme == &self.scheme)
+                && req
+                    .uri()
+                    .authority()
+                    .is_none_or(|value| matches_origin(value.as_str()))
+                && hosts
+                    .next()
+                    .is_none_or(|value| value.to_str().is_ok_and(matches_origin))
+                && hosts.next().is_none()
+                && binding.matches_guest(req);
+        }
         actions.inject_request_headers.iter().all(|header| {
             header.placeholder.as_ref().is_none_or(|placeholder| {
                 self.scheme == Scheme::HTTPS
@@ -123,12 +166,68 @@ impl MitmPolicyContext {
     }
 }
 
+pub(crate) struct RequestReview {
+    pub(crate) decider: Arc<dyn NetworkPolicyDecider>,
+    pub(crate) request: NetworkPolicyRequest,
+    pub(crate) authority: HostWithPort,
+}
+
+impl std::fmt::Debug for RequestReview {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RequestReview").finish_non_exhaustive()
+    }
+}
+
+#[derive(Clone)]
+enum MitmDialPolicy {
+    Tunnel(DialPolicy),
+    PerRequest(Arc<RequestReview>),
+}
+
 #[derive(Clone)]
 struct MitmRequestContext {
-    dial_policy: Option<crate::connect_policy::DialPolicy>,
+    dial_policy: Option<MitmDialPolicy>,
     policy: MitmPolicyContext,
     mitm: Arc<MitmState>,
     upstream: UpstreamClient,
+}
+
+/// Kept outside the transport request until the origin TLS connection is established.
+pub(crate) struct PendingJwt {
+    policy: MitmPolicyContext,
+    guest: Request,
+    binding: Arc<JwtHookBinding>,
+    resolved: ResolvedJwt,
+    client: Option<String>,
+}
+
+impl PendingJwt {
+    pub(crate) async fn install(self, upstream: &mut Request) -> Result<(), Response> {
+        let policy = &self.policy;
+        let current = policy
+            .app_state
+            .evaluate_mitm_hook_request(
+                &policy.target_host,
+                &self.guest,
+                &crate::mitm_hook::MitmHookOrigin {
+                    scheme: policy.scheme.clone(),
+                    port: policy.target_port,
+                },
+                &[policy.credential_destination(&self.guest)],
+            )
+            .await;
+        if matches!(current, Ok(HookEvaluation::Matched { actions })
+            if actions.jwt.as_ref().is_some_and(|active| Arc::ptr_eq(active, &self.binding)))
+            && let Some(_grant) = self.binding.grant.upgrade()
+            && let Some(header) = self.resolved.into_header_if_current()
+        {
+            upstream.headers_mut().insert(AUTHORIZATION, header);
+            return Ok(());
+        }
+        Err(policy
+            .deny_hook(self.guest.method().as_str(), self.client)
+            .await)
+    }
 }
 
 enum MitmPolicyDecision {
@@ -140,6 +239,7 @@ enum MitmPolicyDecision {
 
 const MITM_INSPECT_BODIES: bool = false;
 const MITM_MAX_BODY_BYTES: usize = 4096;
+const REVIEW_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 impl std::fmt::Debug for MitmState {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         // Avoid dumping internal state (CA material, connectors, etc.) to logs.
@@ -151,7 +251,10 @@ impl std::fmt::Debug for MitmState {
 }
 
 impl MitmState {
-    pub(crate) fn new(config: MitmUpstreamConfig) -> Result<Self> {
+    pub(crate) fn new(
+        config: MitmUpstreamConfig,
+        platform_roots: &crate::certs::PlatformRoots,
+    ) -> Result<Self> {
         ensure_rustls_crypto_provider();
 
         // MITM exists when HTTPS policy depends on the inner request: limited-mode method clamps
@@ -165,10 +268,12 @@ impl MitmState {
         let upstream_tls_root_store = crate::certs::upstream_tls_root_store_for_cert_path(
             ca.certificate_path(),
             &crate::certs::ca_env_from_process(),
+            platform_roots,
         )?;
 
         Ok(Self {
             ca,
+            review_handshakes: Semaphore::new(32),
             allow_upstream_proxy: config.allow_upstream_proxy,
             upstream_tls_root_store,
             inspect: MITM_INSPECT_BODIES,
@@ -212,17 +317,14 @@ where
         .clone();
     let target_host = normalize_host(&target.host.to_string());
     let target_port = target.port;
-    let acceptor_data = if scheme == Scheme::HTTPS {
-        Some(mitm.tls_acceptor_data_for_host(&target_host)?)
-    } else {
-        None
-    };
     let mode = stream
         .extensions()
         .get::<NetworkMode>()
         .copied()
         .unwrap_or(NetworkMode::Full);
-    let upstream = if mitm.allow_upstream_proxy {
+    let review = stream.extensions().get::<Arc<RequestReview>>();
+    // A policy reload must not send a reviewed request through an older proxy route.
+    let upstream = if mitm.allow_upstream_proxy && review.is_none() {
         UpstreamClient::from_env_proxy_with_tls_root_store(
             app_state.clone(),
             mitm.upstream_tls_root_store.clone(),
@@ -234,13 +336,19 @@ where
         )
     };
     let request_ctx = Arc::new(MitmRequestContext {
-        dial_policy: stream
-            .extensions()
-            .get::<crate::connect_policy::DialPolicy>()
-            .cloned(),
+        dial_policy: if let Some(review) = review {
+            Some(MitmDialPolicy::PerRequest(Arc::clone(review)))
+        } else {
+            stream
+                .extensions()
+                .get::<DialPolicy>()
+                .cloned()
+                .map(MitmDialPolicy::Tunnel)
+        },
         policy: MitmPolicyContext {
             target_host,
             target_port,
+            tunnel_authorization: DialPolicy::authorization(stream.extensions(), &target),
             scheme,
             mode,
             app_state,
@@ -267,15 +375,31 @@ where
             })),
     );
 
-    match acceptor_data {
-        Some(acceptor_data) => {
-            TlsAcceptorLayer::new(acceptor_data)
-                .with_store_client_hello(true)
-                .into_layer(http_service)
-                .serve(stream)
+    if request_ctx.policy.scheme == Scheme::HTTPS {
+        // Bound unapproved CONNECTs before issuing a certificate. Only the handshake
+        // consumes a slot and has a deadline, not the HTTP session that follows.
+        let mitm = &request_ctx.mitm;
+        let slot = review
+            .map(|_| mitm.review_handshakes.try_acquire())
+            .transpose()
+            .context("too many pending review handshakes")?;
+        let acceptor = TlsAcceptorLayer::new(
+            mitm.tls_acceptor_data_for_host(&request_ctx.policy.target_host)?,
+        )
+        .with_store_client_hello(true)
+        .into_layer(MirrorService::new());
+        let handshake = acceptor.serve(stream);
+        let tls = if let Some(_slot) = slot {
+            tokio::time::timeout(REVIEW_HANDSHAKE_TIMEOUT, handshake)
                 .await
+                .context("review TLS handshake timed out")?
+        } else {
+            handshake.await
         }
-        None => http_service.serve(stream).await,
+        .map_err(|err| anyhow!("MITM handshake error: {err}"))?;
+        http_service.serve(tls).await
+    } else {
+        http_service.serve(stream).await
     }
     .map_err(|err| anyhow!("MITM serve error: {err}"))?;
     Ok(())
@@ -285,8 +409,45 @@ async fn handle_mitm_request(
     mut req: Request,
     request_ctx: Arc<MitmRequestContext>,
 ) -> Result<Response, std::convert::Infallible> {
+    // Inspect the original request before stripping hop-by-hop headers or resolving the host.
+    if let Some(MitmDialPolicy::PerRequest(review)) = &request_ctx.dial_policy {
+        let disconnect = NetworkRequestDisconnect::default();
+        let mut request = review.request.clone();
+        request.method = Some(req.method().to_string());
+        request.disconnect = Some(disconnect.clone());
+        let state = &request_ctx.policy.app_state;
+        let decision = disconnect
+            .track_http_request(
+                Instant::now(),
+                crate::transaction::evaluate(
+                    state,
+                    &review.decider,
+                    &request,
+                    &review.authority,
+                    &mut req,
+                ),
+            )
+            .await;
+        if let Err(response) =
+            crate::http_proxy::enforce_https_decision(state, &request, decision).await
+        {
+            return Ok(response);
+        }
+    }
     crate::aws_sigv4::preserve_signing_headers(&mut req);
     crate::secret_substitution::preserve_body_substitution_headers(&mut req);
+    // A connection-nominated header must not hide a conflicting host or turn a
+    // request that presented a credential into an anonymous one.
+    if let Some(connection) = req.headers().typed_get::<Connection>() {
+        if connection.contains_header("host") {
+            req.extensions_mut().insert(HopByHopAuthority);
+        }
+        if connection.contains_header("authorization") && req.headers().contains_key(AUTHORIZATION)
+        {
+            req.extensions_mut()
+                .insert(crate::mitm_hook::StrippedAuthorization);
+        }
+    }
     let response = match (request_ctx.policy.scheme == Scheme::HTTPS)
         .then(RemoveRequestHeaderLayer::hop_by_hop)
         .into_layer(service_fn(move |req| {
@@ -321,6 +482,32 @@ async fn forward_request(req: Request, request_ctx: &MitmRequestContext) -> Resu
         .extensions()
         .get::<SocketInfo>()
         .map(|info| info.peer_addr().to_string());
+    let policy = &request_ctx.policy;
+    let jwt = if let Some(binding) = hook_actions
+        .as_ref()
+        .and_then(|actions| actions.jwt.as_ref())
+    {
+        let Some(grant) = binding.grant.upgrade() else {
+            return Ok(policy.deny_hook(req.method().as_str(), client).await);
+        };
+        let Some(resolved) = grant.resolve().await else {
+            return Ok(policy.deny_hook(req.method().as_str(), client).await);
+        };
+        // Re-evaluate the same guest fields after provider and network awaits.
+        let mut guest = Request::new(Body::empty());
+        *guest.method_mut() = req.method().clone();
+        *guest.uri_mut() = req.uri().clone();
+        *guest.headers_mut() = req.headers().clone();
+        Some(PendingJwt {
+            policy: policy.clone(),
+            guest,
+            binding: Arc::clone(binding),
+            resolved,
+            client: client.clone(),
+        })
+    } else {
+        None
+    };
     if let Some(signer) = hook_actions
         .as_ref()
         .and_then(|actions| actions.aws_sigv4.as_ref())
@@ -393,13 +580,16 @@ async fn forward_request(req: Request, request_ctx: &MitmRequestContext) -> Resu
         };
         upstream_req = signed;
     }
-    if let Some(policy) = &request_ctx.dial_policy {
+    if let Some(MitmDialPolicy::Tunnel(policy)) = &request_ctx.dial_policy {
         upstream_req.extensions_mut().insert(policy.clone());
     }
     let upstream_resp = if request_ctx.policy.scheme == Scheme::HTTP {
         crate::brokered_tunnel::forward_http_request(upstream_req, &request_ctx.upstream).await?
     } else {
-        request_ctx.upstream.serve(upstream_req).await?
+        request_ctx
+            .upstream
+            .serve_with_jwt(upstream_req, jwt)
+            .await?
     };
     respond_with_inspection(
         upstream_resp,
@@ -482,21 +672,25 @@ async fn evaluate_mitm_policy(
         }
     }
 
-    // CONNECT already handled allowlist/denylist + decider policy. Re-check local/private
-    // resolution here to defend against DNS rebinding between CONNECT and inner HTTPS requests.
-    if matches!(
-        policy
-            .app_state
-            .host_blocked_with_local_binding(
-                &policy.target_host,
-                policy.target_port,
-                /*allow_local_binding*/ None,
-                HostAuthorization::Approved,
-            )
-            .await?,
-        HostBlockDecision::Blocked(HostBlockReason::NotAllowedLocal)
-    ) {
-        let reason = HostBlockReason::NotAllowedLocal.as_str();
+    // An allowlist match at CONNECT isn't an approval. Recheck the current host
+    // policy before hooks or DNS, preserving only an actual decider grant.
+    let authorization = if req.extensions().contains::<DialPolicy>() {
+        let target = HostWithPort::new(policy.target_host.parse()?, policy.target_port);
+        DialPolicy::authorization(req.extensions(), &target)
+    } else {
+        policy.tunnel_authorization
+    };
+    if let HostBlockDecision::Blocked(reason) = policy
+        .app_state
+        .host_blocked_with_local_binding(
+            &policy.target_host,
+            policy.target_port,
+            /*allow_local_binding*/ None,
+            authorization,
+        )
+        .await?
+    {
+        let reason = reason.as_str();
         let _ = policy
             .app_state
             .record_blocked(BlockedRequest::new(BlockedRequestArgs {
@@ -512,7 +706,7 @@ async fn evaluate_mitm_policy(
             }))
             .await;
         warn!(
-            "MITM blocked local/private target after CONNECT (host={}, port={}, method={method}, path={log_path})",
+            "MITM blocked target after CONNECT (host={}, port={}, method={method}, reason={reason}, path={log_path})",
             policy.target_host, policy.target_port
         );
         return Ok(MitmPolicyDecision::Block(blocked_text_response(reason)));
@@ -578,7 +772,7 @@ fn apply_request_credentials(
     app_state: &NetworkProxyState,
     credential_destination: &str,
 ) {
-    app_state.inject_request_credentials(credential_destination, headers);
+    app_state.inject_mitm_request_credentials(credential_destination, headers);
     let Some(actions) = actions else {
         return;
     };

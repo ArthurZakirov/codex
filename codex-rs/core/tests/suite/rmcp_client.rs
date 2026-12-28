@@ -89,6 +89,8 @@ use codex_protocol::protocol::McpStartupFailureReason;
 use codex_protocol::protocol::McpStartupStatus;
 use codex_protocol::protocol::McpToolCallBeginEvent;
 use codex_protocol::protocol::Op;
+use codex_protocol::protocol::SessionSource;
+use codex_protocol::protocol::SubAgentSource;
 use codex_protocol::protocol::ThreadSettingsOverrides;
 use codex_protocol::protocol::TurnSettingsUpdate;
 use codex_protocol::protocol::TurnSettingsUpdateOutcome;
@@ -100,8 +102,11 @@ use codex_protocol::user_input::UserInput;
 use codex_utils_absolute_path::AbsolutePathBuf;
 use codex_utils_cargo_bin::cargo_bin;
 use codex_utils_path_uri::PathUri;
+use core_test_support::AnswerPrompt;
 use core_test_support::apps_test_server::AppsTestServer;
 use core_test_support::assert_regex_match;
+use core_test_support::context_snapshot;
+use core_test_support::context_snapshot::ContextSnapshotOptions;
 use core_test_support::is_remote_test_environment;
 use core_test_support::responses;
 use core_test_support::responses::mount_models_once;
@@ -117,6 +122,7 @@ use core_test_support::test_codex::test_codex;
 use core_test_support::test_codex::test_env;
 use core_test_support::test_codex::turn_permission_fields;
 use core_test_support::test_docker_container_name;
+use core_test_support::tracing::NamedTraceEvents;
 use core_test_support::wait_for_event;
 use core_test_support::wait_for_mcp_server;
 use http::StatusCode;
@@ -395,6 +401,7 @@ fn insert_mcp_server(
             tool_input_schema_max_bytes: None,
             omit_tools_from: None,
             disabled_reason: None,
+            upstream_url: None,
             startup_timeout_sec: Some(Duration::from_secs(10)),
             tool_timeout_sec: options.tool_timeout_sec,
             default_tools_approval_mode: None,
@@ -707,6 +714,133 @@ async fn mcp_namespace_instructions_are_preserved_without_hiding_tools() -> anyh
     Ok(())
 }
 
+#[test_case(false, "mixed_mcp_output_structured_only"; "structured_only_by_default")]
+#[test_case(true, "mixed_mcp_output_with_media"; "structured_then_media")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mixed_mcp_output(mixed_output_enabled: bool, snapshot_name: &str) -> anyhow::Result<()> {
+    use wiremock::Mock;
+    use wiremock::Request;
+    use wiremock::ResponseTemplate;
+    use wiremock::matchers::body_partial_json;
+    use wiremock::matchers::method;
+
+    skip_if_no_network!(Ok(()));
+    let server = responses::start_mock_server().await;
+    let mcp = MockServer::start().await;
+    let tool = json!({
+        "name": "compare_pages",
+        "description": "Compare two versions of a page.",
+        "inputSchema": {"type": "object", "properties": {}},
+    });
+    AppsTestServer::mount_with_tools(&mcp, Arc::new(Mutex::new(vec![tool]))).await?;
+    let mut png = Cursor::new(Vec::new());
+    DynamicImage::new_rgb8(2, 2).write_to(&mut png, image::ImageFormat::Png)?;
+    let after = BASE64_STANDARD.encode(png.into_inner());
+    let result = json!({
+        "structuredContent": {"changed": true},
+        "content": [
+            {"type": "text", "text": r#"{ "changed": true }"#},
+            {"type": "image", "mimeType": "image/png", "data": OPENAI_PNG.trim_start_matches("data:image/png;base64,")},
+            {"type": "text", "text": "The page changed"},
+            {"type": "image", "mimeType": "image/png", "data": after},
+            {"type": "audio", "mimeType": "audio/wav", "data": BASE64_STANDARD.encode(core_test_support::pcm16_wav(/*sample_count*/ 2400))},
+        ],
+    });
+    Mock::given(method("POST"))
+        .and(body_partial_json(
+            json!({"method": "tools/call", "params": {"name": "compare_pages"}}),
+        ))
+        .respond_with(move |request: &Request| {
+            let body: Value = serde_json::from_slice(&request.body).expect("valid MCP request");
+            ResponseTemplate::new(200).set_body_json(json!({
+                "jsonrpc": "2.0", "id": body["id"], "result": result,
+            }))
+        })
+        .with_priority(/*priority*/ 1)
+        .mount(&mcp)
+        .await;
+    let servers = serde_json::from_value(json!({
+        "pages": {
+            "url": format!("{}/api/codex/ps/mcp", mcp.uri()),
+            "environment_id": remote_aware_environment_id(),
+        }
+    }))?;
+    let fixture = test_codex()
+        .with_model_info_override("gpt-6-astra", |model| {
+            model.tool_mode = Some(ToolMode::Direct);
+            model.use_responses_lite = false;
+            model.input_modalities = vec![
+                InputModality::Text,
+                InputModality::Image,
+                InputModality::Audio,
+            ];
+        })
+        .with_config(move |config| {
+            config
+                .mcp_servers
+                .set(servers)
+                .expect("page comparison server");
+            if mixed_output_enabled {
+                config
+                    .features
+                    .enable(Feature::McpDirectCallMixedOutput)
+                    .expect("enable mixed MCP output");
+            }
+        })
+        .build_with_auto_env(&server)
+        .await?;
+    wait_for_mcp_server(&fixture.codex, "pages").await?;
+    let mock = responses::mount_sse_sequence(
+        &server,
+        vec![
+            responses::sse(vec![
+                responses::ev_function_call_with_namespace(
+                    "compare",
+                    "mcp__pages",
+                    "compare_pages",
+                    "{}",
+                ),
+                responses::ev_completed("call"),
+            ]),
+            responses::sse(vec![
+                responses::ev_assistant_message("summary", "The page changed."),
+                responses::ev_completed("done"),
+            ]),
+            responses::sse_completed("follow-up"),
+        ],
+    )
+    .await;
+    fixture
+        .submit_turn("Compare the two versions of the page.")
+        .await?;
+    fixture.submit_turn("What changed?").await?;
+    let requests = mock.requests();
+    assert_eq!(requests.len(), 3);
+    let output = requests[1].function_call_output("compare");
+    assert_eq!(requests[2].function_call_output("compare"), output);
+    // The snapshot labels both images the same, so also check their order.
+    if mixed_output_enabled {
+        assert_eq!(output["output"][2]["image_url"], OPENAI_PNG);
+        assert_eq!(
+            output["output"][4]["image_url"],
+            format!("data:image/png;base64,{after}")
+        );
+    }
+    insta::assert_snapshot!(
+        snapshot_name,
+        context_snapshot::format_labeled_requests_snapshot(
+            "Direct MCP page comparison with JSON, before and after images, text, and audio.",
+            &[
+                ("Initial request", &requests[0]),
+                ("Tool result", &requests[1]),
+                ("Follow-up turn", &requests[2]),
+            ],
+            &ContextSnapshotOptions::default().rewrite_known_segments(),
+        )
+    );
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn text_only_mcp_content_uses_content_items() -> anyhow::Result<()> {
     skip_if_wine_exec!(
@@ -787,32 +921,6 @@ async fn text_only_mcp_content_uses_content_items() -> anyhow::Result<()> {
                 "text": "content item fixture result",
             },
         ])
-    );
-
-    let request_body = request.body_json();
-    let first_turn_id = request_body["client_metadata"]["turn_id"].clone();
-    assert!(first_turn_id.is_string());
-    let expected_attribution = json!({
-        "status": "complete",
-        "sources": [{
-            "server_name": "rmcp",
-            "tool_name": "image_scenario",
-            "first_turn_id": first_turn_id,
-        }],
-    });
-    assert_eq!(
-        serde_json::to_value(codex_core::test_support::mcp_attribution_snapshot(
-            &fixture.codex
-        ))?,
-        expected_attribution,
-    );
-    assert_eq!(
-        serde_json::from_str::<serde_json::Value>(
-            request_body["client_metadata"]["mcp_attribution"]
-                .as_str()
-                .context("MCP attribution should be included for the OpenAI provider")?,
-        )?,
-        expected_attribution,
     );
 
     server.verify().await;
@@ -963,6 +1071,7 @@ async fn environment_mcp_policy_filters_runtime_config_and_model_tools(
                 windows_sandbox_type: fixture.config.permissions.windows_sandbox_type,
                 use_legacy_landlock: fixture.config.features.use_legacy_landlock(),
                 exec_policy: None,
+                plugins: Default::default(),
                 mcp_policy: Some(mcp_policy),
                 network_policy: None,
                 selected_capability_roots: Vec::new(),
@@ -1082,6 +1191,7 @@ async fn future_environment_mcp_policy_applies_on_the_next_turn() -> anyhow::Res
         windows_sandbox_type: fixture.config.permissions.windows_sandbox_type,
         use_legacy_landlock: fixture.config.features.use_legacy_landlock(),
         exec_policy: None,
+        plugins: Default::default(),
         mcp_policy: Some(EnvironmentMcpPolicy {
             servers: Some(BTreeMap::from([(
                 "environment_policy".to_string(),
@@ -1126,9 +1236,9 @@ async fn future_environment_mcp_policy_applies_on_the_next_turn() -> anyhow::Res
     submit_thread_settings(&fixture.codex, settings(config)).await?;
     fixture
         .codex
-        .submit(Op::UserInputAnswer {
-            id: request.turn_id,
-            response: RequestUserInputResponse {
+        .answer_question(
+            &request,
+            RequestUserInputResponse {
                 answers: HashMap::from([(
                     "continue".to_string(),
                     RequestUserInputAnswer {
@@ -1136,7 +1246,7 @@ async fn future_environment_mcp_policy_applies_on_the_next_turn() -> anyhow::Res
                     },
                 )]),
             },
-        })
+        )
         .await?;
     wait_for_event(&fixture.codex, |event| {
         matches!(event, EventMsg::TurnComplete(_))
@@ -1758,6 +1868,7 @@ async fn apps_enabled_turn_skips_pending_optional_mcp_without_cached_tools() -> 
                     http_headers: None,
                     env_http_headers: None,
                     http_headers_helper: None,
+                    http_headers_helper_env_vars: None,
                 },
                 TestMcpServerOptions::default(),
             );
@@ -1829,6 +1940,7 @@ async fn shutdown_cancels_startup_prewarm_waiting_for_mcp_startup() -> anyhow::R
                     http_headers: None,
                     env_http_headers: None,
                     http_headers_helper: None,
+                    http_headers_helper_env_vars: None,
                 },
                 TestMcpServerOptions::default(),
             );
@@ -1885,15 +1997,17 @@ async fn shutdown_cancels_startup_prewarm_waiting_for_mcp_startup() -> anyhow::R
 
 #[derive(Clone, Copy, PartialEq)]
 enum PrewarmMcpScenario {
+    TurnDuringDiscovery,
     Responses,
     ResponsesLite,
     EagerSocketCloses,
 }
 
+#[test_case(PrewarmMcpScenario::TurnDuringDiscovery; "user turn arrives during tool discovery")]
 #[test_case(PrewarmMcpScenario::Responses; "responses")]
 #[test_case(PrewarmMcpScenario::ResponsesLite; "responses lite")]
 #[test_case(PrewarmMcpScenario::EagerSocketCloses; "prewarm reconnects when the eager socket closes")]
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(flavor = "current_thread")]
 async fn startup_prewarm_connects_before_delayed_mcp_tools_then_reuses_socket(
     scenario: PrewarmMcpScenario,
 ) -> anyhow::Result<()> {
@@ -1914,7 +2028,14 @@ async fn startup_prewarm_connects_before_delayed_mcp_tools_then_reuses_socket(
         responses::ev_assistant_message("message-1", "done"),
         responses::ev_completed("turn-1"),
     ];
-    let requests = vec![warmup_events, turn_events];
+    let turn_during_discovery = scenario == PrewarmMcpScenario::TurnDuringDiscovery;
+    let mut claimed =
+        turn_during_discovery.then(|| NamedTraceEvents::subscribe("codex.startup_prewarm.claimed"));
+    let requests = if turn_during_discovery {
+        vec![turn_events]
+    } else {
+        vec![warmup_events, turn_events]
+    };
     let connections = if close_eager_socket {
         // A connection without scripted requests closes as soon as it is accepted.
         vec![Vec::new(), requests]
@@ -1989,10 +2110,27 @@ async fn startup_prewarm_connects_before_delayed_mcp_tools_then_reuses_socket(
             "the eager socket must close before MCP discovery is released"
         );
     }
+    if let Some(claimed) = &mut claimed {
+        fixture.start_text_turn("hello").await?;
+        claimed.next().await?;
+    }
     std::fs::write(
         fixture.workspace_path("allow-prewarm-mcp-initialize"),
         b"ready",
     )?;
+    if turn_during_discovery {
+        core_test_support::wait_for_successful_turn(&fixture.codex).await;
+        assert_eq!(server.handshakes().len(), 1);
+        let requests = server.single_connection();
+        assert_eq!(requests.len(), 1);
+        let first = requests[0].body_json();
+        assert!(first.get("generate").is_none());
+        assert!(first.get("previous_response_id").is_none());
+        assert!(responses::namespace_child_tool(&first, "mcp__delayed_prewarm", "echo").is_some());
+        fixture.codex.shutdown_and_wait().await?;
+        server.shutdown().await;
+        return Ok(());
+    }
     wait_for_mcp_server(&fixture.codex, "delayed_prewarm").await?;
 
     let namespace = "mcp__delayed_prewarm";
@@ -2125,6 +2263,7 @@ async fn interrupt_during_mcp_startup_preserves_user_input_in_history(
                     http_headers: None,
                     env_http_headers: None,
                     http_headers_helper: None,
+                    http_headers_helper_env_vars: None,
                 },
                 TestMcpServerOptions::default(),
             );
@@ -2143,7 +2282,7 @@ async fn interrupt_during_mcp_startup_preserves_user_input_in_history(
     };
     content.push(UserInput::Image {
         image: ImageReference::Inline {
-            image_url: OPENAI_PNG.to_string(),
+            image_url: Arc::from(OPENAI_PNG),
         },
         detail: Some(ImageDetail::High),
     });
@@ -2203,7 +2342,7 @@ async fn interrupt_during_mcp_startup_preserves_user_input_in_history(
             .iter()
             .any(|item| matches!(
                 item,
-                RolloutItem::EventMsg(EventMsg::ThreadSettingsApplied(applied))
+                RolloutItem::EventMsg { event: EventMsg::ThreadSettingsApplied(applied), .. }
                     if applied.thread_id == Some(fixture.session_configured.thread_id)
             ))
     );
@@ -2216,7 +2355,7 @@ async fn interrupt_during_mcp_startup_preserves_user_input_in_history(
     assert!(
         content.contains(&ContentItem::InputImage {
             image: ImageReference::Inline {
-                image_url: OPENAI_PNG.to_string()
+                image_url: Arc::from(OPENAI_PNG)
             },
             detail: Some(ImageDetail::Original),
         }),
@@ -2343,12 +2482,12 @@ async fn local_stdio_server_uses_runtime_fallback_cwd_when_config_omits_cwd() ->
     codex_skills_extension::install(&mut extensions, |config: &Config| {
         codex_skills_extension::SkillsExtensionConfig {
             include_instructions: config.include_skill_instructions,
+            catalog_layout: config.skill_catalog_layout,
             catalog_deltas_enabled: config.features.enabled(Feature::SkillCatalogDeltas),
             omit_descriptions: false,
             max_context_tokens: config.skill_max_context_tokens,
             bundled_skills_enabled: config.bundled_skills_enabled(),
             cloud_skill_enabled: config.cloud_skill_enabled,
-            shadow_selection_enabled: config.features.enabled(Feature::SkillSearch),
         }
     });
     let mut fixture = test_codex()
@@ -2400,7 +2539,7 @@ async fn local_stdio_server_uses_runtime_fallback_cwd_when_config_omits_cwd() ->
     assert_cwd_tool_output(&structured, &expected_cwd);
 
     // The relative MCP executable exists only in the host workspace. A remote
-    // primary must not change its command resolution at startup or refresh.
+    // selection must not change its command resolution at startup or refresh.
     let executor = ExecServerProcess::start().await?;
     let remote_workspace = tempdir()?;
     let remote_skill = remote_workspace
@@ -2442,23 +2581,24 @@ async fn local_stdio_server_uses_runtime_fallback_cwd_when_config_omits_cwd() ->
             .await?;
         fixture.codex = started.thread;
         fixture.session_configured = started.session_configured;
-        wait_for_mcp_server(&fixture.codex, server_name).await?;
+        // The catalog is warm; the optional server starts on its first tool call.
 
-        // A fresh thread must still discover the primary executor's repository
-        // skills; host routing must not silently replace them with local skills.
-        let request = responses::mount_sse_once(
-            &server,
-            responses::sse(vec![responses::ev_completed("remote-skills")]),
-        )
-        .await;
-        fixture.submit_turn("list repository skills").await?;
-        assert!(
-            request
-                .single_request()
-                .message_input_texts("developer")
-                .join("\n")
-                .contains("Remote repository skill fixture")
-        );
+        // Legacy repository skill discovery needs a single selected workspace.
+        if local_roots.is_none() {
+            let request = responses::mount_sse_once(
+                &server,
+                responses::sse(vec![responses::ev_completed("remote-skills")]),
+            )
+            .await;
+            fixture.submit_turn("list repository skills").await?;
+            assert!(
+                request
+                    .single_request()
+                    .message_input_texts("developer")
+                    .join("\n")
+                    .contains("Remote repository skill fixture")
+            );
+        }
 
         let initial = call_cwd_tool(&server, &fixture, server_name, "before-refresh").await?;
         assert_cwd_tool_output(&initial, &expected_cwd);
@@ -2587,8 +2727,8 @@ async fn stdio_mcp_tool_call_includes_sandbox_state_meta(
         .as_mut()
         .expect("bundled model messages");
     messages.confirmation_policies = Some(ConfirmationPolicies {
-        browser_use: browser_policy.map(str::to_owned),
-        computer_use: computer_policy.map(str::to_owned),
+        browser_use: browser_policy.map(Into::into),
+        computer_use: computer_policy.map(Into::into),
     });
     let models_mock = mount_models_once(&server, models).await;
 
@@ -2727,6 +2867,7 @@ async fn stdio_mcp_tool_call_includes_sandbox_state_meta(
                     windows_sandbox_type: fixture.config.permissions.windows_sandbox_type,
                     use_legacy_landlock: fixture.config.features.use_legacy_landlock(),
                     exec_policy: None,
+                    plugins: Default::default(),
                     mcp_policy: None,
                     network_policy: None,
                     selected_capability_roots: Vec::new(),
@@ -3672,6 +3813,9 @@ async fn stdio_image_responses_are_sanitized_for_text_only_model() -> anyhow::Re
                 available_access_programs: None,
                 upgrade: None,
                 model_messages: None,
+                skill_catalog_layout: None,
+                defer_skill_tools: None,
+                short_skill_tool_descriptions: None,
                 include_skills_usage_instructions: false,
                 include_plugin_usage_instructions: false,
                 include_apps_usage_instructions: false,
@@ -3682,7 +3826,6 @@ async fn stdio_image_responses_are_sanitized_for_text_only_model() -> anyhow::Re
                 availability_nux: None,
                 apply_patch_tool_type: None,
                 web_search_tool_type: Default::default(),
-                web_search_provider: None,
                 truncation_policy: TruncationPolicyConfig::bytes(/*limit*/ 10_000),
                 supports_image_detail_original: false,
                 context_window: Some(272_000),
@@ -3693,6 +3836,8 @@ async fn stdio_image_responses_are_sanitized_for_text_only_model() -> anyhow::Re
                 experimental_supported_tools: Vec::new(),
                 input_modalities: vec![InputModality::Text],
                 supports_search_tool: false,
+                deferred_message_user_tools: false,
+                defer_environment_context: false,
                 supports_experimental_context: false,
                 use_responses_lite: false,
                 supports_reasoning_effort_updates: false,
@@ -3705,6 +3850,9 @@ async fn stdio_image_responses_are_sanitized_for_text_only_model() -> anyhow::Re
                 multi_agent_version: None,
                 multi_agent_reasoning_effort: None,
                 multi_agent_tools_in_code_mode: None,
+                code_mode_all_tools_schema: None,
+                compress_skill_paths: None,
+                pathless_host_skills: None,
             }],
         },
     )
@@ -4307,7 +4455,9 @@ async fn streamable_http_tool_call_round_trip(mode: HeadersHelperMode) -> anyhow
                     bearer_token_env_var: None,
                     http_headers: None,
                     env_http_headers: None,
-                    http_headers_helper,
+                    http_headers_helper_env_vars: None,
+                    http_headers_helper: http_headers_helper
+                        .map(codex_config::McpHttpHeadersHelper::new),
                 },
                 TestMcpServerOptions {
                     environment_id: remote_aware_environment_id(),
@@ -4436,6 +4586,7 @@ async fn streamable_http_configured_auth_precedes_chatgpt_auth() -> anyhow::Resu
                     )])),
                     env_http_headers: None,
                     http_headers_helper: None,
+                    http_headers_helper_env_vars: None,
                 },
                 TestMcpServerOptions {
                     environment_id: remote_aware_environment_id(),
@@ -4451,6 +4602,66 @@ async fn streamable_http_configured_auth_precedes_chatgpt_auth() -> anyhow::Resu
     drop(configured_auth_fixture);
     configured_auth_server.shutdown().await;
 
+    Ok(())
+}
+
+#[tokio::test]
+async fn next_turn_recovers_failed_http_startup_and_keeps_ready_server() -> anyhow::Result<()> {
+    skip_if_no_network!(Ok(()));
+
+    let model = responses::start_mock_server().await;
+    let recovering = MockServer::start().await;
+    let unavailable = wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .respond_with(wiremock::ResponseTemplate::new(503))
+        .expect(3..)
+        .mount_as_scoped(&recovering)
+        .await;
+    let healthy = MockServer::start().await;
+    let (_, startup) = AppsTestServer::mount_with_startup_control(&healthy).await?;
+    let endpoint = |server: &MockServer| format!("{}/api/codex/ps/mcp", server.uri());
+    let env = remote_aware_environment_id();
+    let servers = serde_json::from_value(json!({
+        "recovering": {"url": endpoint(&recovering), "environment_id": env},
+        "healthy": {"url": endpoint(&healthy), "environment_id": env},
+    }))?;
+    let mut fixture = test_codex()
+        .with_model_info_override("gpt-5.4", |model| model.supports_search_tool = false)
+        .with_config(move |config| {
+            config.mcp_optional_startup_grace = Duration::ZERO;
+            config.mcp_servers.set(servers).expect("test servers");
+        })
+        .build_with_auto_env(&model)
+        .await?;
+    // Keep the server offline through the first turn's catalog refresh.
+    let first = mount_sse_once(&model, responses::sse_completed("offline")).await;
+    fixture.submit_turn("show available tools").await?;
+    let tool = "calendar_create_event";
+    let request = first.single_request();
+    assert!(request.tool_by_name("mcp__recovering", tool).is_none());
+
+    drop(unavailable);
+    AppsTestServer::mount(&recovering).await?;
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(1)).await;
+    tokio::time::resume();
+
+    let next = mount_sse_once(&model, responses::sse_completed("ready")).await;
+    fixture.submit_turn("check again").await?;
+    let request = next.single_request();
+    assert!(request.tool_by_name("mcp__recovering", tool).is_some());
+    assert!(request.tool_by_name("mcp__healthy", tool).is_some());
+    assert_eq!(startup.initialize_attempts(), 1);
+
+    // The retry may have used new credentials. A subagent must fetch its own catalog.
+    recovering.reset().await;
+    let mut options = fixture.start_thread_options().await;
+    options.session_source = Some(SessionSource::SubAgent(SubAgentSource::Review));
+    fixture.codex = fixture.thread_manager.start_thread(options).await?.thread;
+    let child = mount_sse_once(&model, responses::sse_completed("child")).await;
+    fixture.submit_text_turn("show available tools").await?;
+    let request = child.single_request();
+    assert!(request.tool_by_name("mcp__recovering", tool).is_none());
+    assert!(request.tool_by_name("mcp__healthy", tool).is_some());
     Ok(())
 }
 
@@ -4477,6 +4688,7 @@ async fn streamable_http_chatgpt_auth_is_not_sent_to_configured_origin() -> anyh
                     http_headers: None,
                     env_http_headers: None,
                     http_headers_helper: None,
+                    http_headers_helper_env_vars: None,
                 },
                 TestMcpServerOptions {
                     auth: McpServerAuth::ChatGpt,
@@ -4738,6 +4950,7 @@ async fn streamable_http_with_oauth_round_trip_impl() -> anyhow::Result<()> {
                         unset_authorization_env_var,
                     )])),
                     http_headers_helper: None,
+                    http_headers_helper_env_vars: None,
                 },
                 TestMcpServerOptions {
                     environment_id,

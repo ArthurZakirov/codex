@@ -56,6 +56,7 @@ const MAX_CONCURRENT_ASYNC_HOOKS: usize = 8;
 /// Owns command execution and bounded asynchronous work for one session.
 #[derive(Clone)]
 pub(crate) struct CommandHookRuntime {
+    pub(super) thread_id: ThreadId,
     pub(crate) environment_executor: Option<Arc<dyn crate::HookEnvironmentExecutor>>,
     shell: CommandShell,
     environment: Arc<Vec<(OsString, OsString)>>,
@@ -87,6 +88,7 @@ impl CommandHookRuntime {
     ) -> Self {
         Self {
             environment_executor: None,
+            thread_id,
             shell,
             environment,
             result_sender,
@@ -104,6 +106,7 @@ impl CommandHookRuntime {
     pub(crate) fn reconfigured(&self, shell: CommandShell) -> Self {
         Self {
             environment_executor: self.environment_executor.clone(),
+            thread_id: self.thread_id,
             shell,
             environment: Arc::clone(&self.environment),
             result_sender: self.result_sender.clone(),
@@ -189,6 +192,12 @@ impl CommandHookRuntime {
         });
     }
 
+    pub(crate) fn has_pending_tasks(&self) -> bool {
+        let mut state = self.lock_state();
+        while state.tasks.try_join_next().is_some() {}
+        !state.tasks.is_empty()
+    }
+
     pub(crate) async fn shutdown(&self) {
         let mut tasks = {
             let mut state = self.lock_state();
@@ -268,6 +277,7 @@ pub(crate) async fn run_command(
             Err(error) => (None, String::new(), String::new(), Some(error.to_string())),
         };
         return HandlerRunResult {
+            encrypted_context: Vec::new(),
             structured_content: None,
             context_metadata: codex_protocol::models::ContentItemMetadata::command_hook(),
             started_at,
@@ -433,6 +443,7 @@ fn finish_command_run(
 ) -> HandlerRunResult {
     Span::current().record("hook.command_outcome", completion.outcome);
     HandlerRunResult {
+        encrypted_context: Vec::new(),
         structured_content: None,
         context_metadata: codex_protocol::models::ContentItemMetadata::command_hook(),
         started_at,
@@ -467,6 +478,43 @@ fn build_command(
     #[cfg(windows)]
     if shell.program.is_empty() || shell.args.iter().any(|arg| arg.eq_ignore_ascii_case("/c")) {
         command.raw_arg(format!(r#""{command_line}""#));
+    } else if shell
+        .args
+        .last()
+        .is_some_and(|arg| arg.eq_ignore_ascii_case("-Command"))
+    {
+        // PowerShell forbids top-level statements after named blocks. Look past
+        // leading comments and declarations, but not into native command arguments.
+        let mut script = command_line.trim_start();
+        while let Some((_, rest)) = if script.starts_with('#') {
+            script.split_once('\n')
+        } else if script.starts_with("<#") {
+            script.split_once("#>")
+        } else {
+            None
+        } {
+            script = rest.trim_start();
+        }
+        let mut words = script
+            .split(|c: char| c.is_whitespace() || matches!(c, '{' | '(' | ')' | ';' | '<' | '>'));
+        let first = words.next().unwrap_or_default();
+        let named_block = |word: &str| {
+            ["begin", "process", "end", "clean", "dynamicparam"]
+                .iter()
+                .any(|name| word.eq_ignore_ascii_case(name))
+        };
+        let declaration = first.eq_ignore_ascii_case("param")
+            || first.eq_ignore_ascii_case("using")
+            || script.starts_with('[');
+        if script.contains('{') && (named_block(first) || (declaration && words.any(named_block))) {
+            command.arg(command_line);
+        } else {
+            // PowerShell -Command reduces native failures to 1. Check $? first so a
+            // successful hook doesn't inherit an earlier command's failure.
+            command.arg(format!(
+                "{command_line}\nif ($?) {{ exit 0 }}\nif ($LASTEXITCODE) {{ exit $LASTEXITCODE }}\nexit 1"
+            ));
+        }
     } else {
         command.arg(command_line);
     }

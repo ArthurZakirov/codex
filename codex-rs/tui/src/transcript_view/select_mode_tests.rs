@@ -35,6 +35,27 @@ fn press(view: &mut TranscriptView, cells: &[Arc<dyn HistoryCell>], code: KeyCod
 }
 
 #[test]
+fn select_enter_opens_an_offscreen_link_before_redraw() {
+    let cells: [Arc<dyn HistoryCell>; 2] = [
+        Arc::new(AgentMarkdownCell::new(
+            "[guide](https://example.org)".into(),
+            std::path::Path::new("/"),
+        )),
+        cell(&["more text"; 8]),
+    ];
+    let mut view = TranscriptView::default();
+    render(&mut view, &cells);
+    assert!(view.visible.iter().all(|row| row.index == 1));
+    assert!(view.begin_select_mode(&cells));
+    press(&mut view, &cells, KeyCode::Char('g'));
+    assert!(matches!(
+        view.handle_key(KeyCode::Enter.into(), &cells),
+        Some(ViewAction::OpenLink(url)) if url == "https://example.org"
+    ));
+    assert!(view.is_select_mode());
+}
+
+#[test]
 fn entry_starts_on_the_last_selectable_visible_line() {
     for (cells, expected) in [
         (vec![cell(&["top"]), cell(&["bottom"])], "b"),
@@ -110,6 +131,12 @@ fn character_motion_crosses_line_and_entry_boundaries_without_invisible_stops() 
     press(&mut view, &cells, KeyCode::Left);
     press(&mut view, &cells, KeyCode::Char('v'));
     assert_eq!(view.selected_text(&cells).as_deref(), Some("0"));
+    press(&mut view, &cells, KeyCode::Esc);
+    press(&mut view, &cells, KeyCode::Char('y'));
+    let Some(ViewAction::Copy(text)) = view.handle_key(KeyCode::Char('w').into(), &cells) else {
+        panic!("yw should copy the last glyph and its wrapped space");
+    };
+    assert_eq!(text, "0 ");
 
     let cells = vec![cell(&["ab"]), cell(&["cd"])];
     let mut view = TranscriptView::default();
@@ -233,6 +260,179 @@ fn reverse_line_selection_copies_complete_lines_in_document_order() {
     press(&mut view, &cells, KeyCode::Char('k'));
 
     assert_eq!(view.selected_text(&cells).as_deref(), Some("second\nthird"));
+    assert!(matches!(
+        view.handle_key(KeyCode::Char('Y').into(), &cells),
+        Some(ViewAction::Copy(text)) if text == "second\nthird"
+    ));
+}
+
+#[test]
+fn visual_yank_lines_expands_both_ends_of_the_displayed_revision() {
+    let cells = vec![
+        cell(&["skip", "first line"]),
+        cell(&["second line", "skip"]),
+    ];
+    let updated = vec![cell(&["replaced"])];
+    for (keys, yank) in [
+        ("gjwvww", KeyCode::Char('Y').into()),
+        (
+            "gjwvwwo",
+            KeyEvent::new(KeyCode::Char('y'), KeyModifiers::SHIFT),
+        ),
+    ] {
+        let mut view = TranscriptView::default();
+        render(&mut view, &cells);
+        assert!(view.begin_select_mode(&cells));
+        for key in keys.chars() {
+            press(&mut view, &cells, KeyCode::Char(key));
+        }
+        assert_eq!(
+            view.selected_text(&cells).as_deref(),
+            Some("line\nsecond l")
+        );
+        let Some(ViewAction::Copy(text)) = view.handle_key(yank, &updated) else {
+            panic!("Y should copy the lines touched by the mark");
+        };
+        assert_eq!(text, "first line\nsecond line\n");
+        view.copy_selected_text_with(
+            &updated,
+            &text,
+            /*clear_selection*/ true,
+            |payload, _| {
+                assert_eq!(payload, text);
+                Ok(CopyStatus::Pending(7))
+            },
+        )
+        .unwrap();
+        assert_eq!(view.selected_text(&updated), Some(text));
+        assert_eq!(
+            view.finish_copy(
+                &updated,
+                &(7, Ok(CopyStatus::Confirmed)),
+                /*current*/ true
+            ),
+            Some(false)
+        );
+        assert!(view.is_select_mode());
+        assert!(!view.has_selection_range());
+    }
+}
+
+#[test]
+fn yank_at_a_caret_uses_logical_lines_and_leaves_the_caret_in_place() {
+    let line = "alpha beta gamma delta epsilon zeta eta theta";
+    let cells = vec![cell(&["before", line, "after"])];
+    for (keys, expected) in [
+        ("Y", format!("{line}\n")),
+        ("yy", format!("{line}\n")),
+        ("yk", format!("before\n{line}\n")),
+        ("yj", format!("{line}\nafter")),
+        ("y$", "zeta eta theta".into()),
+        ("y0", "alpha beta gamma delta epsilon ".into()),
+        ("yw", "zeta ".into()),
+        ("ye", "zeta".into()),
+        ("yb", "epsilon ".into()),
+        ("yl", "z".into()),
+    ] {
+        let mut view = select_at_match(&cells, /*width*/ 16, "zeta");
+        let cursor = view.selection.as_ref().unwrap().end;
+        let position = view.position;
+        let mut sequence = keys.chars();
+        let last = sequence.next_back().unwrap();
+        for key in sequence {
+            press(&mut view, &cells, KeyCode::Char(key));
+        }
+        let Some(ViewAction::Copy(text)) = view.handle_key(KeyCode::Char(last).into(), &cells)
+        else {
+            panic!("{keys} should copy");
+        };
+        assert_eq!(text, expected, "{keys}");
+        view.copy_selected_text_with(
+            &cells,
+            &text,
+            /*clear_selection*/ true,
+            |_, _| Ok(CopyStatus::Confirmed),
+        )
+        .unwrap();
+        assert_eq!(
+            (view.selection.as_ref().unwrap().end, view.position),
+            (cursor, position),
+            "{keys}"
+        );
+    }
+}
+
+#[test]
+fn yank_rows_count_adjacent_blank_lines_within_and_between_entries() {
+    for (left, right, start, motion, expected) in [
+        (vec!["alpha", ""], vec!["beta"], "alpha", 'j', "alpha\n"),
+        (vec!["alpha"], vec!["", "beta"], "alpha", 'j', "alpha\n\n"),
+        (vec!["alpha", ""], vec!["beta"], "beta", 'k', "\nbeta"),
+    ] {
+        let cells = [cell(&left), cell(&right)];
+        let mut view = select_at_match(&cells, /*width*/ 32, start);
+        press(&mut view, &cells, KeyCode::Char('y'));
+        let Some(ViewAction::Copy(text)) = view.handle_key(KeyCode::Char(motion).into(), &cells)
+        else {
+            panic!("y{motion} should copy the adjacent logical line");
+        };
+        assert_eq!(text, expected, "{left:?} {right:?} y{motion}");
+    }
+}
+
+#[test]
+fn empty_yank_preserves_an_unmarked_caret_for_yy() {
+    let cells = [cell(&["abc", "", "z"])];
+    let mut view = select_at_match(&cells, /*width*/ 32, "abc");
+    press(&mut view, &cells, KeyCode::Char('j'));
+    for key in ['y', '$', 'y'] {
+        press(&mut view, &cells, KeyCode::Char(key));
+    }
+    assert!(matches!(
+        view.handle_key(KeyCode::Char('y').into(), &cells),
+        Some(ViewAction::Copy(text)) if text == "\n"
+    ));
+}
+
+#[test]
+fn yank_respects_a_configured_mark_markdown_binding() {
+    let cells: [Arc<dyn HistoryCell>; 1] = [Arc::new(AgentMarkdownCell::new(
+        "- copy me".into(),
+        std::path::Path::new("/"),
+    ))];
+    let mut view = select_at_match(&cells, /*width*/ 32, "copy");
+    let config =
+        serde_json::from_value(serde_json::json!({"pager": {"mark_markdown": "shift-y"}})).unwrap();
+    view.set_keymap_bindings(&crate::keymap::RuntimeKeymap::from_config(&config).unwrap());
+    press(&mut view, &cells, KeyCode::Char('Y'));
+    assert!(view.marked_block().is_some());
+}
+
+#[test]
+fn pending_yank_waits_for_a_press_and_escape_only_cancels_the_operator() {
+    let cells = vec![cell(&["hello"])];
+    let mut view = TranscriptView::default();
+    render(&mut view, &cells);
+    assert!(view.begin_select_mode(&cells));
+    press(&mut view, &cells, KeyCode::Char('y'));
+    for kind in [KeyEventKind::Release, KeyEventKind::Repeat] {
+        let key = KeyEvent::new_with_kind(KeyCode::Char('y'), KeyModifiers::NONE, kind);
+        assert!(matches!(
+            view.handle_key(key, &cells),
+            None | Some(ViewAction::Changed)
+        ));
+    }
+    let footer = view
+        .footer_with_navigation(/*width*/ 80, crate::motion::MotionMode::Reduced, "")
+        .unwrap();
+    insta::assert_snapshot!(footer.text.to_string(), @"y copy line · h/l/w/b/e/0/$ copy text · j/k/g/G copy lines · esc cancel");
+    press(&mut view, &cells, KeyCode::Esc);
+    press(&mut view, &cells, KeyCode::Right);
+    press(&mut view, &cells, KeyCode::Char('v'));
+    assert!(matches!(
+        view.handle_key(KeyCode::Char('y').into(), &cells),
+        Some(ViewAction::Copy(text)) if text == "e"
+    ));
 }
 
 #[test]
@@ -282,6 +482,7 @@ fn configured_pager_page_motion_moves_the_select_cursor() {
     render(&mut view, &cells);
     assert!(view.begin_select_mode(&cells));
     press(&mut view, &cells, KeyCode::Char('g'));
+    render(&mut view, &cells);
 
     press(&mut view, &cells, KeyCode::Char('v'));
     assert!(view.select_mode.is_some_and(|mode| mode.mark.is_some()));
@@ -298,6 +499,86 @@ fn configured_pager_page_motion_moves_the_select_cursor() {
             .saturating_add_signed(cursor.row_bias.saturating_neg()),
         5
     );
+
+    render(&mut view, &cells);
+    press(&mut view, &cells, KeyCode::Down);
+    let buffer = render(&mut view, &cells);
+    insta::assert_snapshot!(super::super::tests::text(&buffer), @"
+    line 1
+    line 2
+    line 3
+    line 4
+    line 5
+    line 6
+    ");
+    let area = Rect::new(
+        /*x*/ 0, /*y*/ 1, /*width*/ 32, /*height*/ 5,
+    );
+    let mut shrunk = Buffer::empty(area);
+    view.render(area, &mut shrunk, &cells);
+    assert_eq!(
+        super::super::tests::text(&shrunk),
+        "line 2\nline 3\nline 4\nline 5\nline 6"
+    );
+    let saved_position = view.position;
+    let parked_area = Rect::new(
+        /*x*/ 0, /*y*/ 1, /*width*/ 32, /*height*/ 3,
+    );
+    let mut parked = Buffer::empty(parked_area);
+    view.render_passive(parked_area, &mut parked, &cells, /*inset*/ 0);
+    assert_eq!(view.position, saved_position);
+    assert!(super::super::tests::text(&parked).contains("line 6"));
+    let mut active = Buffer::empty(parked_area);
+    view.render(parked_area, &mut active, &cells);
+    assert_eq!(active, parked);
+    let area = Rect::new(
+        /*x*/ 0, /*y*/ 1, /*width*/ 5, /*height*/ 3,
+    );
+    view.prepare_width(area.width);
+    let mut narrowed = Buffer::empty(area);
+    view.render(area, &mut narrowed, &cells);
+    let cursor = view
+        .select_mode
+        .unwrap()
+        .cursor(view.selection.as_ref().unwrap());
+    assert!(view.visible.iter().any(|visible| visible.key == cursor.key
+        && visible.row == visible.layout.row_for_offset(cursor.offset)));
+
+    let mut cells = cells;
+    cells.insert(
+        0,
+        Arc::new(crate::history_cell::new_user_prompt(
+            "question".into(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        )),
+    );
+    let mut view = TranscriptView::default();
+    view.jump_to_entry(&cells, /*index*/ 0);
+    render(&mut view, &cells);
+    assert!(view.begin_select_mode(&cells));
+    press(&mut view, &cells, KeyCode::PageDown);
+    press(&mut view, &cells, KeyCode::Char('j'));
+    render(&mut view, &cells);
+    let cursor = view.selection.as_ref().unwrap().start;
+    assert!(view.visible.iter().any(|visible| visible.key == cursor.key
+        && visible.row == visible.layout.row_for_offset(cursor.offset)));
+
+    let mut view = TranscriptView::default();
+    view.jump_to_entry(&cells, /*index*/ 0);
+    render(&mut view, &cells);
+    assert!(view.begin_select_mode(&cells));
+    press(&mut view, &cells, KeyCode::PageDown);
+    view.scroll(&cells, /*rows*/ 100);
+    assert_eq!(view.position, Position::Latest);
+    for _ in 0..2 {
+        press(&mut view, &cells, KeyCode::Up);
+    }
+    render(&mut view, &cells);
+    let cursor = view.selection.as_ref().unwrap().start;
+    assert!(view.visible.iter().any(|visible| visible.key == cursor.key
+        && visible.row == visible.layout.row_for_offset(cursor.offset)));
 }
 
 #[test]
@@ -615,6 +896,34 @@ fn accepted_find_pins_an_expanded_match_before_select_mode_exits() {
     );
 }
 #[test]
+fn yank_to_beginning_loads_history_without_moving_the_caret() {
+    let mut cells = vec![cell(&["newer", "after"])];
+    let mut view = select_at_match(&cells, /*width*/ 32, "newer");
+    let start = view.selection.as_ref().unwrap().end;
+    view.history = TranscriptHistoryState::Partial;
+    press(&mut view, &cells, KeyCode::Char('y'));
+    press(&mut view, &cells, KeyCode::Char('g'));
+    assert_eq!(view.history, TranscriptHistoryState::LoadingBeginning);
+    let footer = view
+        .footer_with_navigation(/*width*/ 88, crate::motion::MotionMode::Reduced, "")
+        .unwrap();
+    insta::assert_snapshot!(footer.text.to_string(), @"Loading older lines to copy · esc cancel");
+    for line in ["older", "oldest"] {
+        cells.insert(/*index*/ 0, cell(&[line]));
+        view.history_loaded(&cells, 0..1);
+        assert_eq!(view.selected_text(&cells), None);
+    }
+    view.history = TranscriptHistoryState::Complete;
+    let ViewAction::Copy(text) = view.finish_jump_to_beginning(&cells) else {
+        panic!("yg should copy once after paging");
+    };
+    assert_eq!(text, "oldest\nolder\nnewer\n");
+    view.clear_select_mark();
+    let end = view.selection.as_ref().unwrap().end;
+    assert_eq!((end.key, end.offset), (start.key, start.offset));
+}
+
+#[test]
 fn beginning_motion_finishes_at_the_first_grapheme_after_paging() {
     let mut cells = vec![cell(&["newer"])];
     let mut view = TranscriptView {
@@ -629,7 +938,7 @@ fn beginning_motion_finishes_at_the_first_grapheme_after_paging() {
     cells.insert(/*index*/ 0, cell(&["older"]));
     view.history_loaded(&cells, 0..1);
     view.history = TranscriptHistoryState::Complete;
-    view.complete_select_beginning(&cells);
+    view.finish_jump_to_beginning(&cells);
     press(&mut view, &cells, KeyCode::Char('v'));
     assert_eq!(view.selected_text(&cells).as_deref(), Some("o"));
 }
@@ -806,11 +1115,7 @@ fn select_mode_renders_cursor_and_scannable_footer_hints() {
     ));
 }
 
-fn select_table_at_match(
-    cells: &[Arc<dyn HistoryCell>],
-    width: u16,
-    query: &str,
-) -> TranscriptView {
+fn select_at_match(cells: &[Arc<dyn HistoryCell>], width: u16, query: &str) -> TranscriptView {
     let mut view = TranscriptView::default();
     crate::transcript_view::tests::render(&mut view, cells, width, /*height*/ 32);
     assert!(view.begin_select_mode(cells));
@@ -821,14 +1126,31 @@ fn select_table_at_match(
     view
 }
 
-// These view tests receive the semantic event produced by the app's chord router.
 fn mark_markdown(view: &mut TranscriptView, cells: &[Arc<dyn HistoryCell>]) {
-    let key = crate::keymap::dispatch_event(crate::keymap::KeymapActionId {
-        context: crate::keymap::KeymapContext::Pager,
-        action: "mark_markdown",
-    })
-    .unwrap();
-    press(view, cells, key.code);
+    press(view, cells, KeyCode::Char('m'));
+}
+
+#[test]
+fn linked_table_cell_shows_both_shortcuts_when_they_fit() {
+    let cells: [Arc<dyn HistoryCell>; 1] = [Arc::new(AgentMarkdownCell::new(
+        "| Name | Link |\n|---|---|\n| Manual | [guide](https://example.org) |".into(),
+        std::path::Path::new("/"),
+    ))];
+    let mut view = select_at_match(&cells, /*width*/ 40, "guide");
+    let config =
+        serde_json::from_value(serde_json::json!({"pager": {"mark_markdown": "z"}})).unwrap();
+    view.set_keymap_bindings(&crate::keymap::RuntimeKeymap::from_config(&config).unwrap());
+    let hints = [100, 32, 16].map(|width| {
+        view.footer_with_navigation(width, crate::motion::MotionMode::Reduced, "")
+            .unwrap()
+            .text
+            .to_string()
+    });
+    insta::assert_snapshot!(hints.join("\n"), @r"
+    arrows/hjkl move · v mark text · V mark lines · z mark cell · / find · enter open link · q close
+    z mark cell · enter open link
+    enter open link
+    ");
 }
 
 #[test]
@@ -837,7 +1159,7 @@ fn keyboard_table_mark_selects_cells_and_swaps_rectangle_corners() {
         "| Left | Right |\n|---|---|\n| alpha | Beta |\n| Gamma | delta |".into(),
         std::path::Path::new("/"),
     ))];
-    let mut view = select_table_at_match(&cells, /*width*/ 32, "Beta");
+    let mut view = select_at_match(&cells, /*width*/ 32, "Beta");
     let footer = |view: &TranscriptView| {
         view.footer_with_navigation(/*width*/ 32, crate::motion::MotionMode::Reduced, "")
             .unwrap()
@@ -898,7 +1220,7 @@ fn keyboard_table_header_rectangle_excludes_record_values() {
         std::path::Path::new("/"),
     )) as Arc<dyn HistoryCell>];
     for width in [10, 32] {
-        let mut view = select_table_at_match(&cells, width, "Left");
+        let mut view = select_at_match(&cells, width, "Left");
         mark_markdown(&mut view, &cells);
         press(&mut view, &cells, KeyCode::Right);
         assert_eq!(
@@ -916,7 +1238,7 @@ fn shift_click_extends_from_the_fixed_in_cell_text_anchor() {
         std::path::Path::new("/"),
     )) as Arc<dyn HistoryCell>];
     for (motion, target, expected) in [(KeyCode::Left, "e", "bcd"), (KeyCode::Right, "a", "ab")] {
-        let mut view = select_table_at_match(&cells, /*width*/ 32, "bcd");
+        let mut view = select_at_match(&cells, /*width*/ 32, "bcd");
         mark_markdown(&mut view, &cells);
         press(&mut view, &cells, KeyCode::Char('v'));
         press(&mut view, &cells, motion);
@@ -953,7 +1275,7 @@ fn in_cell_word_motion_projects_boundaries_past_escaped_pipes() {
             format!("| {header} | B |\n|---|---|"),
             std::path::Path::new("/"),
         )) as Arc<dyn HistoryCell>];
-        let mut view = select_table_at_match(&cells, /*width*/ 8, query);
+        let mut view = select_at_match(&cells, /*width*/ 8, query);
         mark_markdown(&mut view, &cells);
         press(&mut view, &cells, KeyCode::Char('v'));
         press(&mut view, &cells, KeyCode::Char(motion));
@@ -970,7 +1292,7 @@ fn shift_click_replaces_the_cell_mark_at_the_same_endpoint() {
         "| Left | Right |\n|---|---|\n| alpha | Beta |\n| Gamma | delta |".into(),
         std::path::Path::new("/"),
     )) as Arc<dyn HistoryCell>];
-    let mut view = select_table_at_match(&cells, /*width*/ 32, "Beta");
+    let mut view = select_at_match(&cells, /*width*/ 32, "Beta");
     mark_markdown(&mut view, &cells);
     press(&mut view, &cells, KeyCode::Down);
     crate::transcript_view::tests::render(&mut view, &cells, /*width*/ 32, /*height*/ 12);
@@ -1009,7 +1331,7 @@ fn keyboard_cell_word_motion_crosses_a_wrapped_identifier() {
         "| Name | Value |\n|---|---|\n| abcdefghijklmnop next | 1 |".into(),
         std::path::Path::new("/"),
     )) as Arc<dyn HistoryCell>];
-    let mut view = select_table_at_match(&cells, /*width*/ 12, "abcd");
+    let mut view = select_at_match(&cells, /*width*/ 12, "abcd");
     mark_markdown(&mut view, &cells);
     press(&mut view, &cells, KeyCode::Char('v'));
     press(&mut view, &cells, KeyCode::Char('e'));
@@ -1032,7 +1354,7 @@ fn keyboard_table_motion_skips_record_labels_and_reaches_empty_cells() {
         std::path::Path::new("/"),
     ))];
     for width in [32, 10] {
-        let mut view = select_table_at_match(&cells, width, "Beta");
+        let mut view = select_at_match(&cells, width, "Beta");
         mark_markdown(&mut view, &cells);
         press(&mut view, &cells, KeyCode::Char('j'));
         press(&mut view, &cells, KeyCode::Char('j'));
@@ -1068,7 +1390,7 @@ fn keyboard_cell_text_crosses_wraps_without_selecting_neighbors() {
         std::path::Path::new("/"),
     ))];
     for width in [34, 12] {
-        let mut view = select_table_at_match(&cells, width, "界");
+        let mut view = select_at_match(&cells, width, "界");
         mark_markdown(&mut view, &cells);
         press(&mut view, &cells, KeyCode::Char('v'));
         assert_eq!(view.selected_text(&cells).as_deref(), Some("界"));
@@ -1115,4 +1437,365 @@ fn keyboard_cell_text_crosses_wraps_without_selecting_neighbors() {
             "width {width}"
         );
     }
+}
+
+fn marked_markdown_at(
+    markdown: &str,
+    width: u16,
+    query: &str,
+) -> (TranscriptView, [Arc<dyn HistoryCell>; 1]) {
+    let cells: [Arc<dyn HistoryCell>; 1] = [Arc::new(AgentMarkdownCell::new(
+        markdown.into(),
+        std::path::Path::new("/"),
+    ))];
+    let mut view = select_at_match(&cells, width, query);
+    mark_markdown(&mut view, &cells);
+    (view, cells)
+}
+
+#[test]
+fn markdown_mark_copies_wrapped_siblings_from_the_displayed_revision() {
+    let (mut view, cells) = marked_markdown_at(
+        "## Release notes\n\nRead the **界 changes** before updating.\n\nRead the **界 changes** before updating.",
+        /*width*/ 20,
+        "Release",
+    );
+    assert_eq!(
+        view.selected_text(&cells).as_deref(),
+        Some("## Release notes")
+    );
+    press(&mut view, &cells, KeyCode::Down);
+    let pair = "## Release notes\n\nRead the **界 changes** before updating.";
+    assert_eq!(view.selected_text(&cells).as_deref(), Some(pair));
+    press(&mut view, &cells, KeyCode::Tab);
+    let section = format!("{pair}\n\nRead the **界 changes** before updating.");
+    press(&mut view, &cells, KeyCode::Char('/'));
+    press(&mut view, &cells, KeyCode::Esc);
+    let updated = [cell(&["new revision"])];
+    let painted = crate::transcript_view::tests::render(
+        &mut view, &updated, /*width*/ 24, /*height*/ 8,
+    );
+    let hints = [120, 45].map(|width| {
+        view.footer_with_navigation(width, crate::motion::MotionMode::Reduced, "")
+            .unwrap()
+            .text
+            .to_string()
+    });
+    let selected = painted
+        .content()
+        .chunks(24)
+        .map(|row| {
+            row.iter()
+                .filter(|c| c.modifier.contains(ratatui::style::Modifier::REVERSED))
+                .map(ratatui::buffer::Cell::symbol)
+                .collect::<String>()
+                .trim_end()
+                .to_owned()
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    insta::assert_snapshot!(format!("{}\n{}", selected.trim_end(), hints.join("\n")));
+    let Some(ViewAction::Copy(text)) = view.handle_key(KeyCode::Char('y').into(), &updated) else {
+        panic!("expected copy")
+    };
+    view.copy_selected_text_with(
+        &updated,
+        &text,
+        /*clear_selection*/ false,
+        |text, format| {
+            assert_eq!(
+                (text, format),
+                (
+                    section.as_str(),
+                    crate::clipboard_copy::CopyFormat::Markdown
+                )
+            );
+            Ok(CopyStatus::Confirmed)
+        },
+    )
+    .unwrap();
+    press(&mut view, &updated, KeyCode::BackTab);
+    assert_eq!(view.selected_text(&updated).as_deref(), Some(pair));
+    press(&mut view, &updated, KeyCode::Char('o'));
+    press(&mut view, &updated, KeyCode::Down);
+    assert_eq!(
+        view.selected_text(&updated).as_deref(),
+        Some("Read the **界 changes** before updating.")
+    );
+}
+
+#[test]
+fn markdown_mark_expands_and_moves_between_sections() {
+    let macos = "### macOS\n\nOpen the **disk image**.\n\nDrag the app.";
+    let linux = "### Linux\n\nUnpack the archive.\n\n***";
+    let platforms = format!("{macos}\n\n{linux}");
+    let install = format!("## Install\n\n{platforms}");
+    let (mut view, cells) = marked_markdown_at(
+        &format!("{install}\n\n## Usage"),
+        /*width*/ 32,
+        "macOS",
+    );
+    assert_eq!(view.selected_text(&cells).as_deref(), Some("### macOS"));
+    for (key, expected) in [
+        (KeyCode::Right, "Open the **disk image**."),
+        (KeyCode::Left, "### macOS"),
+        (KeyCode::Tab, macos),
+        (KeyCode::Char('l'), linux),
+        (KeyCode::BackTab, "### Linux"),
+        (KeyCode::Tab, linux),
+        (KeyCode::Char('h'), macos),
+        (KeyCode::Char('j'), platforms.as_str()),
+        (KeyCode::Tab, install.as_str()),
+        (KeyCode::BackTab, platforms.as_str()),
+        (KeyCode::Char('k'), macos),
+        (KeyCode::Tab, install.as_str()),
+        (KeyCode::BackTab, macos),
+    ] {
+        press(&mut view, &cells, key);
+        assert_eq!(
+            view.selected_text(&cells).as_deref(),
+            Some(expected),
+            "{key:?}"
+        );
+    }
+}
+
+#[test]
+fn markdown_sections_respect_heading_rank_and_parser_containers() {
+    let (mut view, cells) = marked_markdown_at(
+        "# Guide\n\n> Intro\n> -----\n>\n> #### Example\n>\n> ```sh\n> # a comment\n> ```\n\nOutside the quote.\n\n# Usage",
+        /*width*/ 40,
+        "Example",
+    );
+    for (key, expected) in [
+        (KeyCode::Tab, "#### Example\n\n```sh\n# a comment\n```"),
+        (
+            KeyCode::Tab,
+            "## Intro\n\n#### Example\n\n```sh\n# a comment\n```",
+        ),
+        (KeyCode::BackTab, "#### Example\n\n```sh\n# a comment\n```"),
+        (KeyCode::BackTab, "#### Example"),
+    ] {
+        press(&mut view, &cells, key);
+        assert_eq!(
+            view.selected_text(&cells).as_deref(),
+            Some(expected),
+            "{key:?}"
+        );
+    }
+}
+
+#[test]
+fn markdown_mark_expands_nested_items_and_recovers_original_sibling_range() {
+    let (mut view, cells) = marked_markdown_at(
+        "- First\n- Parent\n  - **Nested**\n  - Second\n  - Third\n- Last",
+        /*width*/ 32,
+        "Nested",
+    );
+    assert_eq!(view.selected_text(&cells).as_deref(), Some("- **Nested**"));
+    press(&mut view, &cells, KeyCode::Char('j'));
+    let pair = "- **Nested**\n- Second";
+    assert_eq!(view.selected_text(&cells).as_deref(), Some(pair));
+    // Move from the active end of the pair, staying within the nested list.
+    for (key, expected) in [
+        (KeyCode::Char('l'), "- Third"),
+        (KeyCode::Right, "- Third"),
+        (KeyCode::Left, "- Second"),
+        (KeyCode::Tab, "- **Nested**\n- Second\n- Third"),
+        (KeyCode::BackTab, "- Second"),
+        (KeyCode::Char('h'), "- **Nested**"),
+        (KeyCode::Left, "- **Nested**"),
+        (KeyCode::Right, "- Second"),
+        (KeyCode::Char('k'), pair),
+    ] {
+        press(&mut view, &cells, key);
+        assert_eq!(
+            view.selected_text(&cells).as_deref(),
+            Some(expected),
+            "{key:?}"
+        );
+    }
+    press(&mut view, &cells, KeyCode::Char('o'));
+    press(&mut view, &cells, KeyCode::Tab);
+    assert_eq!(
+        view.selected_text(&cells).as_deref(),
+        Some("- **Nested**\n- Second\n- Third")
+    );
+    let hints = [120, 40].map(|width| {
+        use ratatui::style::Modifier;
+        let footer = view
+            .footer_with_navigation(width, crate::motion::MotionMode::Reduced, "")
+            .unwrap();
+        footer.text.lines[0]
+            .spans
+            .iter()
+            .map(|span| {
+                if span.style.add_modifier.contains(Modifier::BOLD) {
+                    format!("**{}**", span.content)
+                } else {
+                    span.content.to_string()
+                }
+            })
+            .collect::<String>()
+    });
+    insta::assert_snapshot!("markdown_list_footer", hints.join("\n"));
+    press(&mut view, &cells, KeyCode::Tab);
+    assert_eq!(
+        view.selected_text(&cells).as_deref(),
+        Some("- Parent\n  - **Nested**\n  - Second\n  - Third")
+    );
+    press(&mut view, &cells, KeyCode::BackTab);
+    press(&mut view, &cells, KeyCode::BackTab);
+    assert_eq!(view.selected_text(&cells).as_deref(), Some(pair));
+    press(&mut view, &cells, KeyCode::Char('v'));
+    assert_eq!(view.selected_text(&cells).as_deref(), Some("S"));
+}
+
+#[test]
+fn markdown_mark_copies_code_with_language_and_only_selected_quote_levels() {
+    let (mut view, cells) = marked_markdown_at(
+        "> > ```rust\n> > let example = 1;\n> >\n> > example\n> > ```",
+        /*width*/ 16,
+        "example",
+    );
+    let code = "```rust\nlet example = 1;\n\nexample\n```";
+    assert_eq!(view.selected_text(&cells).as_deref(), Some(code));
+    view.handle_key(KeyEvent::new(KeyCode::Up, KeyModifiers::ALT), &cells);
+    assert_eq!(
+        view.selected_text(&cells).as_deref(),
+        Some("> ```rust\n> let example = 1;\n> \n> example\n> ```")
+    );
+    view.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::ALT), &cells);
+    assert_eq!(view.selected_text(&cells).as_deref(), Some(code));
+}
+
+#[test]
+fn markdown_mark_copies_empty_items_at_the_edges_of_a_list() {
+    let (mut view, cells) =
+        marked_markdown_at("- [ ] \n- [x] Done\n- [ ] ", /*width*/ 32, "Done");
+    press(&mut view, &cells, KeyCode::Tab); // Paragraph to item.
+    press(&mut view, &cells, KeyCode::Tab); // Item to list.
+    assert_eq!(
+        view.selected_text(&cells).as_deref(),
+        Some("- [ ] \n- [x] Done\n- [ ] ")
+    );
+    let buffer = render(&mut view, &cells);
+    let highlighted: Vec<_> = buffer
+        .content()
+        .chunks(usize::from(buffer.area.width))
+        .map(|row| {
+            row.iter()
+                .filter(|cell| cell.modifier.contains(ratatui::style::Modifier::REVERSED))
+                .map(ratatui::buffer::Cell::symbol)
+                .collect::<String>()
+        })
+        .map(|row| row.trim().to_owned())
+        .filter(|row| !row.is_empty())
+        .collect();
+    insta::assert_snapshot!(highlighted.join("\n"), @"
+    • ☐
+    ☑ Done
+    ☐
+    ");
+
+    press(&mut view, &cells, KeyCode::BackTab);
+    press(&mut view, &cells, KeyCode::Right);
+    assert_eq!(view.selected_text(&cells).as_deref(), Some("- [ ] "));
+}
+
+#[test]
+fn markdown_mark_can_start_on_a_list_with_no_item_text() {
+    let cells: [Arc<dyn HistoryCell>; 1] = [Arc::new(AgentMarkdownCell::new(
+        "- [ ] \n- [x] ".into(),
+        std::path::Path::new("/"),
+    ))];
+    let mut view = TranscriptView::default();
+    render(&mut view, &cells);
+    assert!(view.begin_select_mode(&cells));
+    mark_markdown(&mut view, &cells);
+    assert_eq!(view.selected_text(&cells).as_deref(), Some("- [x] "));
+    press(&mut view, &cells, KeyCode::Tab);
+    assert_eq!(
+        view.selected_text(&cells).as_deref(),
+        Some("- [ ] \n- [x] ")
+    );
+}
+
+#[test]
+fn markdown_mark_fences_rendered_mermaid_as_plain_code() {
+    let (mut view, cells) = marked_markdown_at(
+        "```mermaid\nflowchart LR\nA[Start] --> B[Finish]\n```",
+        /*width*/ 80,
+        "Finish",
+    );
+    let text = view.selected_text(&cells).unwrap();
+    let body = text
+        .strip_prefix("```\n")
+        .and_then(|text| text.strip_suffix("\n```"))
+        .unwrap();
+    assert!(body.contains("Start") && body.contains("Finish"));
+    assert!(!body.contains("flowchart LR"));
+}
+
+#[test]
+fn markdown_mark_can_round_trip_from_rectangle_to_table() {
+    let table = "| Left | Right |\n|---|---|\n| alpha | **Beta** |\n| Gamma | delta |";
+    for width in [10, 32] {
+        let (mut view, cells) = marked_markdown_at(table, width, "Beta");
+        press(&mut view, &cells, KeyCode::Down);
+        let rectangle = view.selected_text(&cells).unwrap();
+        press(&mut view, &cells, KeyCode::Tab);
+        assert_eq!(view.selected_text(&cells).as_deref(), Some(table));
+        press(&mut view, &cells, KeyCode::BackTab);
+        assert_eq!(view.selected_text(&cells), Some(rectangle));
+    }
+}
+
+#[test]
+fn markdown_mark_copies_the_visible_task_label_and_only_the_selected_container() {
+    let (mut view, cells) = marked_markdown_at(
+        "- [x] :codex-followup[Check **status**]{prompt=\"hidden instruction\"}\n\n  Read the logs.\n\n- [ ] Retry",
+        /*width*/ 24,
+        "status",
+    );
+    assert_eq!(
+        view.selected_text(&cells).as_deref(),
+        Some("Check **status**")
+    );
+    press(&mut view, &cells, KeyCode::Tab);
+    assert_eq!(
+        view.selected_text(&cells).as_deref(),
+        Some("- [x] Check **status**\n\n  Read the logs.")
+    );
+}
+
+#[test]
+fn markdown_mark_expands_the_live_table_at_the_revision_seen_before_the_next_delta() {
+    let mut stream = crate::streaming::controller::StreamController::new(
+        /*width*/ Some(32),
+        std::path::Path::new("/"),
+        crate::history_cell::HistoryRenderMode::Rich,
+    );
+    stream.push("| Left | Right |\n|---|---|\n| alpha | **Beta** |\n");
+    let mut view = TranscriptView::default();
+    view.sync_live_tail(
+        /*width*/ 32,
+        /*key*/ None,
+        |_| Some(stream.current_tail_lines()),
+    );
+    render(&mut view, &[]);
+    assert!(view.begin_select_mode(&[]));
+    mark_markdown(&mut view, &[]);
+    stream.push("| newer | delta |\n");
+    view.sync_live_tail(
+        /*width*/ 32,
+        /*key*/ None,
+        |_| Some(stream.current_tail_lines()),
+    );
+    render(&mut view, &[]);
+    press(&mut view, &[], KeyCode::Tab);
+    assert_eq!(
+        view.selected_text(&[]).as_deref(),
+        Some("| Left | Right |\n|---|---|\n| alpha | **Beta** |")
+    );
 }

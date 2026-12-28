@@ -1,4 +1,4 @@
-//! Handles gateway device login during TUI startup.
+//! Selects device authorization during startup and handles gateway device login.
 use crate::app_server_session::AppServerSession;
 use crate::app_server_session::is_method_not_found;
 use crate::legacy_core::config::Config;
@@ -15,46 +15,37 @@ use codex_app_server_protocol::GatewayOAuthReadResponse;
 use codex_app_server_protocol::GatewayOAuthStatus;
 use codex_app_server_protocol::ServerNotification;
 use codex_app_server_protocol::ThreadStatus;
+use codex_cloud_config::ConfigServerLoginMethod;
+pub(crate) use codex_login::prefer_device_login;
 use std::io;
 
-pub(crate) async fn prefer_device_login() -> bool {
-    if crate::clipboard_copy::is_ssh_session()
-        || cfg!(target_os = "linux")
-            && !["DISPLAY", "WAYLAND_DISPLAY"]
-                .iter()
-                .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()))
-    {
-        return true;
+#[allow(clippy::print_stdout)]
+pub(crate) async fn config_server_login_method(
+    supports_device_auth: bool,
+) -> ConfigServerLoginMethod {
+    if should_use_device_auth(supports_device_auth, prefer_device_login()).await {
+        ConfigServerLoginMethod::DeviceCode {
+            browser_fallback: Some(|url| {
+                println!("{}", codex_cloud_config::config_server_sign_in_message(url));
+                let _ = webbrowser::open(url);
+            }),
+            present: |prompt| {
+                println!(
+                    "{}",
+                    codex_cloud_config::config_server_device_code_message(prompt)
+                )
+            },
+        }
+    } else {
+        ConfigServerLoginMethod::Browser
     }
-    #[cfg(not(windows))]
-    let browser_available = webbrowser::Browser::is_available;
-    #[cfg(windows)]
-    let browser_available = has_http_handler;
-    !tokio::task::spawn_blocking(browser_available)
-        .await
-        .unwrap_or(false)
 }
 
-#[cfg(windows)]
-fn has_http_handler() -> bool {
-    use windows_sys::Win32::Foundation::S_FALSE;
-    use windows_sys::Win32::UI::Shell::ASSOCF_IS_PROTOCOL;
-    use windows_sys::Win32::UI::Shell::ASSOCSTR_COMMAND;
-    use windows_sys::Win32::UI::Shell::AssocQueryStringW;
-
-    let mut chars = 0;
-    // A null output buffer asks Windows for the size of the registered HTTP command.
-    let result = unsafe {
-        AssocQueryStringW(
-            ASSOCF_IS_PROTOCOL,
-            ASSOCSTR_COMMAND,
-            windows_sys::w!("http"),
-            std::ptr::null(),
-            std::ptr::null_mut(),
-            &mut chars,
-        )
-    };
-    result == S_FALSE && chars > 1
+async fn should_use_device_auth(
+    supports_device_auth: bool,
+    prefer_device: impl Future<Output = bool>,
+) -> bool {
+    supports_device_auth && prefer_device.await
 }
 
 pub(crate) async fn needs_device_login(
@@ -62,12 +53,11 @@ pub(crate) async fn needs_device_login(
     prefer_device: impl Future<Output = bool>,
 ) -> bool {
     state.required
-        && state.supports_device_auth
         && matches!(
             state.status,
             Some(GatewayOAuthStatus::NotReady | GatewayOAuthStatus::Failed)
         )
-        && prefer_device.await
+        && should_use_device_auth(state.supports_device_auth, prefer_device).await
 }
 
 /// Starts device-code login if this session will use a gateway that needs sign-in.
@@ -141,6 +131,7 @@ pub(crate) async fn start_if_needed(
         .request_typed(ClientRequest::GatewayOAuthLogin {
             request_id: server.next_request_id(),
             params: Some(GatewayOAuthLoginParams {
+                target: None,
                 device_auth: true,
                 model_provider: Some(state.provider_id),
             }),
@@ -206,6 +197,7 @@ pub(crate) async fn handle_event_during_device_login(
             Ok(false)
         }
         AppServerEvent::ServerNotification(_)
+        | AppServerEvent::CloudInventoryChanged(_)
         | AppServerEvent::ThreadStreamDisconnected(_)
         | AppServerEvent::ThreadStreamReconnected(_) => Ok(false),
     }

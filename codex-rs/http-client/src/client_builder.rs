@@ -18,6 +18,7 @@ use crate::BuildRouteAwareHttpClientError;
 use crate::ClientRouteClass;
 use crate::HttpClient;
 use crate::HttpClientFactory;
+use crate::HttpClientReuseKey;
 use crate::HttpClientTlsConfig;
 use crate::OutboundProxyRoute;
 use crate::chatgpt_cloudflare_cookies::ChatGptCookieStore;
@@ -45,16 +46,21 @@ pub struct HttpClientBuilder {
     chatgpt_cookie_store: Option<Arc<ChatGptCookieStore>>,
     pub(crate) request_logging: RequestLogging,
     tls_backend: TlsBackend,
+    reuse_key: Option<Arc<HttpClientReuseKey>>,
     pub(crate) tls: HttpClientTlsConfig,
+    #[cfg(unix)]
+    pub(crate) unix_socket: Option<std::path::PathBuf>,
     #[cfg(windows)]
     windows_proxy_pipe_path: Option<std::path::PathBuf>,
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Default)]
 enum TlsBackend {
     #[default]
     TransportDefault,
     Rustls,
+    #[cfg(target_os = "macos")]
+    MacosRustls(Arc<rustls::ClientConfig>),
 }
 
 impl HttpClientFactory {
@@ -103,6 +109,27 @@ impl HttpClientBuilder {
             .into_client()
     }
 
+    /// Offer TLS 1.3 with Keychain validation. Configured CA bundles still take precedence
+    /// when the shared client resolves the route.
+    #[cfg(target_os = "macos")]
+    pub fn build_with_macos_rustls(
+        mut self,
+        factory: &HttpClientFactory,
+        route_class: ClientRouteClass,
+    ) -> Result<HttpClient, rustls::Error> {
+        use rustls_platform_verifier::ConfigVerifierExt;
+
+        ensure_rustls_crypto_provider();
+        let mut config = rustls::ClientConfig::with_platform_verifier()?;
+        config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+        self.tls_backend = TlsBackend::MacosRustls(Arc::new(config));
+        // Already using rustls. A fallback retry would replace the platform verifier.
+        Ok(
+            crate::RouteAwareClientPool::with_builder(factory.clone(), route_class, self)
+                .into_client(),
+        )
+    }
+
     /// Uses HTTP/2 for SDKs such as gRPC that require framed bidirectional bodies.
     pub fn http2_prior_knowledge(mut self) -> Self {
         // Native TLS may lack ALPN support; HTTPS HTTP/2 requires advertising h2.
@@ -119,6 +146,12 @@ impl HttpClientBuilder {
 
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Pin a verified direct route even when a route-aware pool builds the client later.
+    pub fn with_reuse_key(mut self, key: Arc<HttpClientReuseKey>) -> Self {
+        self.reuse_key = Some(key);
+        self
     }
 
     /// Applies every configured value unless the request sets that header explicitly.
@@ -262,22 +295,6 @@ impl HttpClientBuilder {
         self
     }
 
-    /// Builds a client using the transport's default proxy behavior.
-    ///
-    /// # Legacy compatibility only
-    ///
-    /// This bypasses [`HttpClientFactory`] and therefore does not honor its configured outbound
-    /// proxy policy. New product traffic must use [`Self::build_respecting_outbound_proxy_policy`]
-    /// or [`HttpClientFactory::build_client`].
-    #[deprecated(
-        note = "legacy compatibility only; use HttpClientFactory::build_client or build_respecting_outbound_proxy_policy"
-    )]
-    pub fn build_with_transport_default_proxy(
-        self,
-    ) -> Result<HttpClient, BuildCustomCaTransportError> {
-        self.build_with_proxy_routing(ProxyRouting::TransportDefault)
-    }
-
     /// Builds a client that connects directly without using a proxy.
     ///
     /// # Exceptional use only
@@ -287,8 +304,11 @@ impl HttpClientBuilder {
     /// sandbox traffic whose egress routing is handled separately. Ordinary outbound product
     /// traffic must use [`Self::build_respecting_outbound_proxy_policy`] or
     /// [`HttpClientFactory::build_client`].
-    pub fn build_direct(self) -> Result<HttpClient, BuildCustomCaTransportError> {
-        self.build_with_proxy_routing(ProxyRouting::Direct)
+    pub fn build_direct(mut self) -> Result<HttpClient, BuildCustomCaTransportError> {
+        let request_logging = self.request_logging;
+        let default_headers = self.default_headers.take().unwrap_or_default();
+        build_reqwest_client_with_custom_ca(self.reqwest_builder(ProxyRouting::Direct))
+            .map(|inner| HttpClient::from_parts(inner, request_logging, default_headers))
     }
 
     /// Builds a transport-default client while preserving the legacy custom-CA fallback.
@@ -326,16 +346,6 @@ impl HttpClientBuilder {
         }
     }
 
-    fn build_with_proxy_routing(
-        mut self,
-        proxy_routing: ProxyRouting,
-    ) -> Result<HttpClient, BuildCustomCaTransportError> {
-        let request_logging = self.request_logging;
-        let default_headers = self.default_headers.take().unwrap_or_default();
-        build_reqwest_client_with_custom_ca(self.reqwest_builder(proxy_routing))
-            .map(|inner| HttpClient::from_parts(inner, request_logging, default_headers))
-    }
-
     pub(crate) fn build_with_custom_ca_fallback(
         self,
         proxy_routing: ProxyRouting,
@@ -356,6 +366,9 @@ impl HttpClientBuilder {
         let inner = match build_with_custom_ca(self.clone().reqwest_builder(proxy_routing)) {
             Ok(inner) => inner,
             Err(error) => {
+                if let Some(key) = &self.reuse_key {
+                    let _ = key.fallback.set(());
+                }
                 tracing::event!(
                     target: "codex_otel.log_only",
                     tracing::Level::WARN,
@@ -397,6 +410,17 @@ impl HttpClientBuilder {
 
     fn base_reqwest_builder(self) -> reqwest::ClientBuilder {
         let mut builder = reqwest::Client::builder();
+        if self
+            .reuse_key
+            .as_ref()
+            .is_some_and(|key| key.proxy == ProxyRouting::Direct)
+        {
+            builder = builder.no_proxy();
+        }
+        #[cfg(unix)]
+        if let Some(path) = self.unix_socket {
+            builder = builder.unix_socket(path);
+        }
         #[cfg(windows)]
         if let Some(path) = self.windows_proxy_pipe_path {
             builder = builder.windows_named_pipe(path);
@@ -412,9 +436,16 @@ impl HttpClientBuilder {
                 .http2_keep_alive_interval(interval)
                 .http2_keep_alive_timeout(timeout);
         }
-        if self.tls_backend == TlsBackend::Rustls || self.tls.client_identity.is_some() {
-            ensure_rustls_crypto_provider();
-            builder = builder.use_rustls_tls();
+        match self.tls_backend {
+            #[cfg(target_os = "macos")]
+            TlsBackend::MacosRustls(config) => {
+                builder = builder.use_preconfigured_tls(Arc::unwrap_or_clone(config));
+            }
+            TlsBackend::TransportDefault if self.tls.client_identity.is_none() => {}
+            TlsBackend::Rustls | TlsBackend::TransportDefault => {
+                ensure_rustls_crypto_provider();
+                builder = builder.use_rustls_tls();
+            }
         }
         if let Some(certificate) = self.tls.root_certificate {
             builder = builder
@@ -459,14 +490,17 @@ impl Default for HttpClientBuilder {
             chatgpt_cookie_store: None,
             request_logging: RequestLogging::Enabled,
             tls_backend: TlsBackend::TransportDefault,
+            reuse_key: None,
             tls: HttpClientTlsConfig::default(),
+            #[cfg(unix)]
+            unix_socket: None,
             #[cfg(windows)]
             windows_proxy_pipe_path: None,
         }
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ProxyRouting {
     TransportDefault,
     Direct,

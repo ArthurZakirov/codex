@@ -40,10 +40,13 @@ use codex_app_server_protocol::TurnStatus as AppServerTurnStatus;
 use codex_app_server_protocol::WebSearchItem;
 use codex_protocol::error::CodexErr;
 use codex_protocol::error::UsageLimitReachedError;
+use codex_protocol::protocol::AskForApproval;
+use codex_protocol::protocol::GranularApprovalConfig;
 use codex_protocol::protocol::RealtimeConversationVersion;
 use codex_protocol::protocol::ThreadSource;
 use pretty_assertions::assert_eq;
 use serde_json::json;
+use std::sync::Arc;
 
 #[tokio::test]
 async fn image_preparation_fact_is_included_in_turn_event() {
@@ -129,10 +132,12 @@ fn turn_event_serializes_expected_shape() {
             reasoning_summary: Some("detailed".to_string()),
             service_tier: "flex".to_string(),
             approval_policy: "on-request".to_string(),
+            granular_approval_config: None,
             approvals_reviewer: "auto_review".to_string(),
             guardian_v2_enabled: true,
             multi_agent_version: codex_protocol::protocol::MultiAgentVersion::V2,
             sandbox_network_access: true,
+            windows_mxc_opt_out: true,
             collaboration_mode: Some("plan"),
             personality: Some("pragmatic".to_string()),
             workspace_kind: Some("projectless".to_string()),
@@ -151,6 +156,7 @@ fn turn_event_serializes_expected_shape() {
             explicit_client_interrupt_requested_at_ms: None,
             turn_error: None,
             codex_error_kind: None,
+            codex_error_subreason: None,
             codex_error_http_status_code: None,
             usage_limit_window_minutes: None,
             steer_count: Some(0),
@@ -193,6 +199,8 @@ fn turn_event_serializes_expected_shape() {
                 "critical_path_duration_ms": null,
                 "critical_path_inference_ms": null,
                 "critical_path_sampling_ms": null,
+                "critical_path_sampling_engine_ttft_ms": null,
+                "critical_path_sampling_engine_generation_ms": null,
                 "critical_path_compaction_ms": null,
                 "critical_path_auto_review_ms": null,
                 "critical_path_auto_review_overhead_ms": null,
@@ -238,6 +246,7 @@ fn turn_event_serializes_expected_shape() {
                 "guardian_v2_enabled": true,
                 "multi_agent_version": "v2",
                 "sandbox_network_access": true,
+                "windows_mxc_opt_out": true,
                 "collaboration_mode": "plan",
                 "personality": "pragmatic",
                 "workspace_kind": "projectless",
@@ -256,6 +265,7 @@ fn turn_event_serializes_expected_shape() {
                 "explicit_client_interrupt_requested_at_ms": null,
                 "turn_error": null,
                 "codex_error_kind": null,
+                "codex_error_subreason": null,
                 "codex_error_http_status_code": null,
                 "usage_limit_window_minutes": null,
                 "steer_count": 0,
@@ -414,7 +424,14 @@ async fn turn_lifecycle_emits_turn_event() {
         })
     );
     assert!(payload["event_params"].get("product_client_id").is_none());
+    assert_eq!(payload["event_params"]["approval_policy"], "on-request");
+    assert!(
+        payload["event_params"]
+            .get("granular_approval_config")
+            .is_none()
+    );
     assert_eq!(payload["event_params"]["guardian_v2_enabled"], json!(false));
+    assert_eq!(payload["event_params"]["windows_mxc_opt_out"], json!(false));
     assert_eq!(payload["event_params"]["ephemeral"], json!(false));
     assert_eq!(payload["event_params"]["workspace_kind"], json!(null));
     assert_eq!(payload["event_params"]["num_input_images"], json!(1));
@@ -452,6 +469,13 @@ async fn turn_lifecycle_emits_turn_event() {
 async fn turn_event_counts_completed_tool_items() {
     let mut reducer = AnalyticsReducer::default();
     let mut out = Vec::new();
+    let granular = GranularApprovalConfig {
+        sandbox_approval: false,
+        rules: true,
+        skill_approval: false,
+        request_permissions: true,
+        mcp_elicitations: true,
+    };
 
     ingest_turn_prerequisites(
         &mut reducer,
@@ -467,6 +491,7 @@ async fn turn_event_counts_completed_tool_items() {
             AnalyticsFact::Custom(CustomAnalyticsFact::TurnResolvedConfig(Box::new(
                 TurnResolvedConfigFact {
                     turn_metadata: test_turn_metadata(Some("root-ancestor")),
+                    approval_policy: AskForApproval::Granular(granular),
                     ..sample_turn_resolved_config("thread-2", "turn-2")
                 },
             ))),
@@ -566,7 +591,7 @@ async fn turn_event_counts_completed_tool_items() {
             status: "completed".to_string(),
             revised_prompt: None,
             image: GeneratedImageRef::Inline {
-                result: "ok".to_string(),
+                result: Arc::from("ok"),
             },
             transparent_background: None,
             failure: None,
@@ -574,6 +599,7 @@ async fn turn_event_counts_completed_tool_items() {
             input_images: Vec::new(),
             imagegen_request_id: Some("req-imagegen-123".to_string()),
             generation_id: Some("gen-image-123".to_string()),
+            image_metadata: Default::default(),
         }),
     ];
 
@@ -721,6 +747,17 @@ async fn turn_event_counts_completed_tool_items() {
         .expect("turn event should be emitted");
     let payload = serde_json::to_value(turn_event).expect("serialize turn event");
     assert_eq!(payload["event_params"]["root_turn_id"], "root-ancestor");
+    assert_eq!(payload["event_params"]["approval_policy"], "granular");
+    assert_eq!(
+        payload["event_params"]["granular_approval_config"],
+        json!({
+            "sandbox_approval": false,
+            "rules": true,
+            "skill_approval": false,
+            "request_permissions": true,
+            "mcp_elicitations": true,
+        }),
+    );
     assert_eq!(
         payload["event_params"]["voice_session_id"],
         "work-voice-456"
@@ -896,6 +933,171 @@ async fn turn_lifecycle_emits_failed_turn_event() {
 }
 
 #[tokio::test]
+async fn turn_event_records_a_subreason_for_the_matching_terminal_failure() {
+    use codex_app_server_protocol::CodexErrorInfo;
+    use codex_protocol::error::CodexErrorDetails;
+    use codex_protocol::error::CodexErrorSubreason;
+    use codex_protocol::error::RetryLimitReachedError;
+    use codex_protocol::error::UnexpectedResponseError;
+
+    let catalog_miss = || {
+        CodexErr::new(CodexErrorDetails::ModelNotFound {
+            message: "Model not found".to_string(),
+            status: None,
+        })
+        .with_subreason(Some(CodexErrorSubreason::ModelNotInAccessibleCatalog))
+    };
+    let unsupported_value = || {
+        CodexErr::InvalidRequest("Unsupported value".to_string())
+            .with_subreason(Some(CodexErrorSubreason::UnsupportedValue))
+    };
+    let route_rate_limit = || {
+        CodexErr::RetryLimit(RetryLimitReachedError {
+            status: http::StatusCode::TOO_MANY_REQUESTS,
+            request_id: Some("gateway-request".to_string()),
+        })
+        .with_subreason(Some(CodexErrorSubreason::RouteRateLimitExceeded))
+    };
+    let request_authorization_denial = || {
+        CodexErr::UnexpectedStatus(UnexpectedResponseError {
+            status: http::StatusCode::FORBIDDEN,
+            body: String::new(),
+            url: None,
+            user_message: None,
+            cf_ray: None,
+            request_id: None,
+            identity_authorization_error: None,
+            identity_error_code: None,
+        })
+        .with_subreason(Some(CodexErrorSubreason::RequestAuthorizationDenied))
+    };
+
+    for (error, status, terminal_error, expected) in [
+        (
+            request_authorization_denial(),
+            AppServerTurnStatus::Failed,
+            Some(CodexErrorInfo::HttpConnectionFailed {
+                http_status_code: Some(403),
+            }),
+            json!("request_authorization_denied"),
+        ),
+        (
+            request_authorization_denial(),
+            AppServerTurnStatus::Failed,
+            Some(CodexErrorInfo::HttpConnectionFailed {
+                http_status_code: Some(401),
+            }),
+            json!(null),
+        ),
+        (
+            request_authorization_denial(),
+            AppServerTurnStatus::Completed,
+            None,
+            json!(null),
+        ),
+        (
+            catalog_miss(),
+            AppServerTurnStatus::Failed,
+            Some(CodexErrorInfo::ModelNotFound),
+            json!("model_not_in_accessible_catalog"),
+        ),
+        (
+            catalog_miss(),
+            AppServerTurnStatus::Failed,
+            Some(CodexErrorInfo::Other),
+            json!(null),
+        ),
+        (
+            catalog_miss(),
+            AppServerTurnStatus::Completed,
+            None,
+            json!(null),
+        ),
+        (
+            unsupported_value(),
+            AppServerTurnStatus::Failed,
+            Some(CodexErrorInfo::Other),
+            json!("unsupported_value"),
+        ),
+        (
+            unsupported_value(),
+            AppServerTurnStatus::Failed,
+            Some(CodexErrorInfo::ModelNotFound),
+            json!(null),
+        ),
+        (
+            unsupported_value(),
+            AppServerTurnStatus::Completed,
+            None,
+            json!(null),
+        ),
+        (
+            route_rate_limit(),
+            AppServerTurnStatus::Failed,
+            Some(CodexErrorInfo::ResponseTooManyFailedAttempts {
+                http_status_code: Some(429),
+            }),
+            json!("route_rate_limit_exceeded"),
+        ),
+        (
+            route_rate_limit(),
+            AppServerTurnStatus::Failed,
+            Some(CodexErrorInfo::ResponseTooManyFailedAttempts {
+                http_status_code: Some(500),
+            }),
+            json!(null),
+        ),
+        (
+            route_rate_limit(),
+            AppServerTurnStatus::Completed,
+            None,
+            json!(null),
+        ),
+    ] {
+        let mut reducer = AnalyticsReducer::default();
+        let mut out = Vec::new();
+        ingest_turn_prerequisites(
+            &mut reducer,
+            &mut out,
+            /*include_initialize*/ true,
+            /*include_resolved_config*/ true,
+            /*include_started*/ true,
+            /*include_token_usage*/ false,
+        )
+        .await;
+        reducer
+            .ingest(
+                AnalyticsFact::Custom(CustomAnalyticsFact::TurnCodexError(Box::new(
+                    TurnCodexErrorFact::from_codex_err(
+                        "thread-2".to_string(),
+                        "turn-2".to_string(),
+                        &error,
+                    ),
+                ))),
+                &mut out,
+            )
+            .await;
+        reducer
+            .ingest(
+                AnalyticsFact::Notification(Box::new(sample_turn_completed_notification(
+                    "thread-2",
+                    "turn-2",
+                    status,
+                    terminal_error,
+                ))),
+                &mut out,
+            )
+            .await;
+
+        let [event] = out.as_slice() else {
+            panic!("expected one turn event");
+        };
+        let payload = serde_json::to_value(event).expect("serialize turn event");
+        assert_eq!(payload["event_params"]["codex_error_subreason"], expected);
+    }
+}
+
+#[tokio::test]
 async fn turn_event_reports_decisive_usage_limit_window() {
     let usage_limit = |limit_window_minutes| {
         CodexErr::UsageLimitReached(UsageLimitReachedError {
@@ -1023,6 +1225,7 @@ async fn turn_completed_without_started_notification_emits_null_started_at() {
 
 #[tokio::test]
 async fn critical_path_payload_preserves_capture_status_and_emits_once() {
+    use crate::IncompleteReason;
     use crate::TurnCriticalPath;
     use crate::TurnCriticalPathDurations;
     use crate::TurnProfileFact;
@@ -1032,15 +1235,19 @@ async fn critical_path_payload_preserves_capture_status_and_emits_once() {
         AppServerTurnStatus::Completed,
         AppServerTurnStatus::Interrupted,
     ] {
-        for (critical_path, expected) in [
+        for (critical_path, expected, expected_reasons) in [
             (
                 TurnCriticalPath::Disabled,
                 json!([
                     "disabled", null, null, null, null, null, null, null, null, null
                 ]),
+                None,
             ),
             (
-                TurnCriticalPath::Incomplete,
+                TurnCriticalPath::Incomplete(vec![
+                    IncompleteReason::CodeModeUnsupported,
+                    IncompleteReason::UnattributedUserWait,
+                ]),
                 json!([
                     "incomplete",
                     null,
@@ -1053,12 +1260,15 @@ async fn critical_path_payload_preserves_capture_status_and_emits_once() {
                     null,
                     null
                 ]),
+                Some(json!(["code_mode_unsupported", "unattributed_user_wait"])),
             ),
             (
                 TurnCriticalPath::Complete(TurnCriticalPathDurations {
                     duration_ms: 1234,
                     inference_ms: 700,
                     sampling_ms: 500,
+                    sampling_engine_ttft_ms: Some(100),
+                    sampling_engine_generation_ms: Some(300),
                     compaction_ms: 200,
                     auto_review_ms: 200,
                     auto_review_overhead_ms: Some(40),
@@ -1068,12 +1278,15 @@ async fn critical_path_payload_preserves_capture_status_and_emits_once() {
                     unknown_ms: 4,
                 }),
                 json!(["complete", 1234, 700, 500, 200, 200, 100, 150, 80, 4]),
+                None,
             ),
             (
                 TurnCriticalPath::Complete(TurnCriticalPathDurations {
                     duration_ms: 1234,
                     inference_ms: 1234,
                     sampling_ms: 1234,
+                    sampling_engine_ttft_ms: None,
+                    sampling_engine_generation_ms: None,
                     compaction_ms: 0,
                     auto_review_ms: 0,
                     auto_review_overhead_ms: Some(0),
@@ -1083,6 +1296,7 @@ async fn critical_path_payload_preserves_capture_status_and_emits_once() {
                     unknown_ms: 0,
                 }),
                 json!(["complete", 1234, 1234, 1234, 0, 0, 0, 0, 0, 0]),
+                None,
             ),
         ] {
             let mut reducer = AnalyticsReducer::default();
@@ -1100,6 +1314,13 @@ async fn critical_path_payload_preserves_capture_status_and_emits_once() {
             let expected_review_overhead = match &critical_path {
                 TurnCriticalPath::Complete(value) => value.auto_review_overhead_ms,
                 _ => None,
+            };
+            let expected_engine = match &critical_path {
+                TurnCriticalPath::Complete(value) => (
+                    value.sampling_engine_ttft_ms,
+                    value.sampling_engine_generation_ms,
+                ),
+                _ => (None, None),
             };
             profile.critical_path = critical_path;
             reducer
@@ -1145,8 +1366,20 @@ async fn critical_path_payload_preserves_capture_status_and_emits_once() {
                 expected
             );
             assert_eq!(
+                params.get("critical_path_incomplete_reasons"),
+                expected_reasons.as_ref()
+            );
+            assert_eq!(
                 params.get("critical_path_auto_review_overhead_ms"),
                 Some(&json!(expected_review_overhead))
+            );
+            assert_eq!(
+                params.get("critical_path_sampling_engine_ttft_ms"),
+                Some(&json!(expected_engine.0))
+            );
+            assert_eq!(
+                params.get("critical_path_sampling_engine_generation_ms"),
+                Some(&json!(expected_engine.1))
             );
             assert_eq!(params["tool_blocking_ms"], json!(250));
             assert_eq!(params["duration_ms"], json!(1234));

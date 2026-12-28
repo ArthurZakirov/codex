@@ -1,6 +1,7 @@
 //! Covers literal instruction templates and missing-versus-empty inputs.
 
 use super::*;
+use codex_protocol::openai_models::AsyncCompactionMessages;
 use codex_protocol::openai_models::ConfigShellToolType;
 use codex_protocol::openai_models::ModelMessages;
 use codex_protocol::openai_models::ModelVisibility;
@@ -25,6 +26,9 @@ fn test_model(model_messages: Option<ModelMessages>) -> ModelInfo {
         availability_nux: None,
         upgrade: None,
         model_messages,
+        skill_catalog_layout: None,
+        defer_skill_tools: None,
+        short_skill_tool_descriptions: None,
         include_skills_usage_instructions: false,
         include_plugin_usage_instructions: false,
         include_apps_usage_instructions: false,
@@ -34,7 +38,6 @@ fn test_model(model_messages: Option<ModelMessages>) -> ModelInfo {
         default_verbosity: None,
         apply_patch_tool_type: None,
         web_search_tool_type: Default::default(),
-        web_search_provider: None,
         truncation_policy: TruncationPolicyConfig::bytes(/*limit*/ 10_000),
         supports_image_detail_original: false,
         context_window: None,
@@ -45,6 +48,8 @@ fn test_model(model_messages: Option<ModelMessages>) -> ModelInfo {
         experimental_supported_tools: vec![],
         input_modalities: vec![],
         supports_search_tool: false,
+        deferred_message_user_tools: false,
+        defer_environment_context: false,
         supports_experimental_context: false,
         use_responses_lite: false,
         supports_reasoning_effort_updates: false,
@@ -57,6 +62,41 @@ fn test_model(model_messages: Option<ModelMessages>) -> ModelInfo {
         multi_agent_version: None,
         multi_agent_reasoning_effort: None,
         multi_agent_tools_in_code_mode: None,
+        code_mode_all_tools_schema: None,
+        compress_skill_paths: None,
+        pathless_host_skills: None,
+    }
+}
+
+#[test]
+fn async_compaction_framing_requires_two_usable_literal_messages() {
+    let at_limit = "é".repeat(256);
+    let over_limit = "é".repeat(257);
+    let before = "  {{ literal }}\n";
+    for (start, end, expected) in [
+        (
+            Some(before),
+            Some(at_limit.as_str()),
+            Some((before, at_limit.as_str())),
+        ),
+        (None, Some("continue"), None),
+        (Some(before), None, None),
+        (Some(" \n"), Some("continue"), None),
+        (Some(before), Some(""), None),
+        (Some(over_limit.as_str()), Some("continue"), None),
+        (Some(before), Some(over_limit.as_str()), None),
+    ] {
+        let model = test_model(Some(ModelMessages {
+            async_compaction: Some(AsyncCompactionMessages {
+                before_suffix: start.map(Into::into),
+                after_suffix: end.map(Into::into),
+            }),
+            ..Default::default()
+        }));
+        assert_eq!(
+            ResolvedModelMessages::from_model(&model).async_compaction_framing(),
+            expected
+        );
     }
 }
 
@@ -64,7 +104,7 @@ fn test_model(model_messages: Option<ModelMessages>) -> ModelInfo {
 fn renders_literal_templates() {
     let template = "Hello {{ personality }}\n\n# Personality\n\nFixed instructions";
     let model = test_model(Some(ModelMessages {
-        instructions_template: Some(template.to_string()),
+        instructions_template: Some(template.into()),
         ..Default::default()
     }));
     assert_eq!(
@@ -83,7 +123,7 @@ fn missing_and_empty_templates_render_empty_but_retain_presence() {
         (Some(ModelMessages::default()), None),
         (
             Some(ModelMessages {
-                instructions_template: Some(String::new()),
+                instructions_template: Some("".into()),
                 ..Default::default()
             }),
             Some(""),

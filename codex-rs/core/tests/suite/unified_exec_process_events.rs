@@ -24,6 +24,7 @@ use codex_protocol::permissions::project_roots_glob_pattern;
 use codex_protocol::protocol::AskForApproval;
 use codex_protocol::protocol::EnvironmentConfigState;
 use codex_protocol::protocol::EventMsg;
+use codex_protocol::protocol::ExecCommandStatus;
 use codex_protocol::protocol::Op;
 use codex_protocol::protocol::ReviewDecision;
 use codex_protocol::protocol::ThreadSettingsOverrides;
@@ -51,8 +52,7 @@ use serde_json::Value;
 use serde_json::json;
 use std::fs;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
-use std::sync::atomic::Ordering;
+use std::sync::OnceLock;
 use std::time::Duration;
 use test_case::test_case;
 use tokio::net::TcpListener;
@@ -65,6 +65,7 @@ use tokio_tungstenite::tungstenite::Message;
 const CALL_ID: &str = "pushed-remote-process-events";
 const POLL_CALL_ID: &str = "poll-remote-process-events";
 const DRAIN_POLL_CALL_ID: &str = "poll-during-remote-drain";
+const DENIED_OUTPUT: &str = "private command output\nread-only file system";
 const COMPLETE_OUTPUT: &str = "pushed remote output\n";
 const RECOVERED_OUTPUT: &str = "recovered missing output\n";
 const RETAINED_OUTPUT: &str = "retained output\n";
@@ -92,12 +93,13 @@ enum PushedExecScenario {
     CodexPathDisabledFeature,
     CodexPathWithExplicitOverride,
     UnusableCodexPath,
-    DirectDenied,
+    DirectDenied { output_closed: bool },
     DenyWin,
     DenyWinUnchanged,
     DenyOldLinux,
     DenyOldLinuxWithRoot(FileSystemAccessMode),
     DenyLinux,
+    SavedRuleWithSlashTmp(SavedRuleExecutor),
     ElevatedPowerShell,
     RejectedLongWindowsDangerousCommand,
     SandboxedInterceptedPatch,
@@ -108,6 +110,14 @@ enum PushedExecScenario {
     FullDiskInterceptedPatch,
     LegacyExit,
     ReplayGap,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SavedRuleExecutor {
+    OldWindows,
+    OldLinux,
+    Linux,
+    Windows,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -189,6 +199,16 @@ async fn respond_environment_info(
 ) {
     let shell = if matches!(
         scenario,
+        PushedExecScenario::SavedRuleWithSlashTmp(SavedRuleExecutor::OldWindows)
+    ) {
+        json!({ "name": "bash", "path": "C:/Program Files/Git/bin/bash.exe" })
+    } else if matches!(
+        scenario,
+        PushedExecScenario::SavedRuleWithSlashTmp(SavedRuleExecutor::OldLinux)
+    ) {
+        json!({ "name": "zsh", "path": "//usr/bin/zsh" })
+    } else if matches!(
+        scenario,
         PushedExecScenario::DenyWin
             | PushedExecScenario::DenyWinUnchanged
             | PushedExecScenario::ElevatedPowerShell
@@ -211,6 +231,11 @@ async fn respond_environment_info(
         json!({ "name": "zsh", "path": "/bin/zsh" })
     };
     let platform_os = match scenario {
+        PushedExecScenario::SavedRuleWithSlashTmp(
+            SavedRuleExecutor::OldWindows | SavedRuleExecutor::OldLinux,
+        ) => None,
+        PushedExecScenario::SavedRuleWithSlashTmp(SavedRuleExecutor::Windows) => Some("windows"),
+        PushedExecScenario::SavedRuleWithSlashTmp(_) => Some("linux"),
         PushedExecScenario::DenyWin
         | PushedExecScenario::DenyWinUnchanged
         | PushedExecScenario::RejectedLongWindowsDangerousCommand => Some("windows"),
@@ -238,7 +263,11 @@ async fn respond_environment_info(
     ) {
         capabilities["linuxRootWritePreservesDevices"] = json!(true);
     }
-    if matches!(scenario, PushedExecScenario::DenyLinux) {
+    if matches!(
+        scenario,
+        PushedExecScenario::DenyLinux
+            | PushedExecScenario::SavedRuleWithSlashTmp(SavedRuleExecutor::Linux)
+    ) {
         capabilities["linuxApprovedRootWritePreservesRestrictions"] = json!(true);
     }
     let mut response = json!({
@@ -269,7 +298,8 @@ async fn respond_environment_info(
 async fn serve_exec_with_pushed_events(
     listener: TcpListener,
     scenario: PushedExecScenario,
-    process_started: Arc<AtomicBool>,
+    process_start_ms: Arc<OnceLock<i64>>,
+    windows_backend: Option<&'static str>,
     output_ready: Arc<tokio::sync::Notify>,
     drain_read_ready: Arc<tokio::sync::Notify>,
 ) -> PushedExecServerResult {
@@ -286,11 +316,26 @@ async fn serve_exec_with_pushed_events(
         let request = read_exec_server_json(&mut websocket, STARTUP_TIMEOUT).await;
         match request["method"].as_str() {
             Some("process/start") => {
-                process_started.store(true, Ordering::SeqCst);
+                process_start_ms
+                    .set(chrono::Utc::now().timestamp_millis())
+                    .expect("first process/start");
                 break request;
             }
             Some("environment/info") => {
                 respond_environment_info(&mut websocket, &request["id"], scenario).await;
+            }
+            Some("fs/getMetadata") if request["params"]["path"] == "file:///C:/workspace" => {
+                send_exec_server_json(
+                    &mut websocket,
+                    json!({
+                        "id": request["id"],
+                        "result": {
+                            "isDirectory": true, "isFile": false, "isSymlink": false,
+                            "size": 0, "createdAtMs": 0, "modifiedAtMs": 0,
+                        }
+                    }),
+                )
+                .await;
             }
             Some("fs/getMetadata") => {
                 send_exec_server_json(
@@ -453,11 +498,24 @@ async fn serve_exec_with_pushed_events(
         .await;
     }
 
+    let mut result = json!({ "processId": &process_id });
+    if let Some(backend) = windows_backend {
+        result["sandboxType"] = json!(backend);
+        // A post-launch timestamp must be distinguishable even on fast loopback.
+        let received_at_ms = *process_start_ms.get().expect("process/start");
+        timeout(STARTUP_TIMEOUT, async {
+            while chrono::Utc::now().timestamp_millis() <= received_at_ms {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("clock should advance before the launch response");
+    }
     send_exec_server_json(
         &mut websocket,
         json!({
             "id": process_start["id"],
-            "result": { "processId": &process_id }
+            "result": result
         }),
     )
     .await;
@@ -580,6 +638,7 @@ async fn serve_exec_with_pushed_events(
         | PushedExecScenario::DenyOldLinux
         | PushedExecScenario::DenyOldLinuxWithRoot(_)
         | PushedExecScenario::DenyLinux
+        | PushedExecScenario::SavedRuleWithSlashTmp(_)
         | PushedExecScenario::CodexPath
         | PushedExecScenario::CodexPathDefaultFeature
         | PushedExecScenario::CodexPathDisabledFeature
@@ -617,20 +676,38 @@ async fn serve_exec_with_pushed_events(
         PushedExecScenario::RejectedLongWindowsDangerousCommand => {
             panic!("dangerous command must not reach the executor")
         }
-        PushedExecScenario::DirectDenied => {
+        PushedExecScenario::DirectDenied { output_closed } => {
+            send_exec_server_json(
+                &mut websocket,
+                json!({"method": "process/output", "params": {
+                    "processId": &process_id, "seq": 1, "stream": "stderr",
+                    "chunk": BASE64_STANDARD.encode(DENIED_OUTPUT),
+                }}),
+            )
+            .await;
             send_exec_server_json(
                 &mut websocket,
                 json!({
                     "method": "process/exited",
                     "params": {
                         "processId": &process_id,
-                        "seq": 1,
-                        "exitCode": 1,
+                        "seq": 2,
+                        "exitCode": if output_closed { 0 } else { 1 },
                         "sandboxDenied": true,
                     }
                 }),
             )
             .await;
+            if output_closed {
+                send_exec_server_json(
+                    &mut websocket,
+                    json!({
+                        "method": "process/closed",
+                        "params": { "processId": &process_id, "seq": 3 }
+                    }),
+                )
+                .await;
+            }
         }
         PushedExecScenario::SandboxedInterceptedPatch
         | PushedExecScenario::SandboxedDirectPatch
@@ -749,12 +826,12 @@ async fn serve_exec_with_pushed_events(
                         "failure": null,
                         "sandboxDenied": false,
                     }),
-                    PushedExecScenario::DirectDenied => json!({
+                    PushedExecScenario::DirectDenied { output_closed } => json!({
                         "chunks": [],
-                        "nextSeq": 2,
+                        "nextSeq": if output_closed { 4 } else { 3 },
                         "exited": true,
-                        "exitCode": 1,
-                        "closed": false,
+                        "exitCode": if output_closed { 0 } else { 1 },
+                        "closed": output_closed,
                         "failure": null,
                         "sandboxDenied": true,
                     }),
@@ -763,6 +840,7 @@ async fn serve_exec_with_pushed_events(
                     | PushedExecScenario::DenyOldLinux
                     | PushedExecScenario::DenyOldLinuxWithRoot(_)
                     | PushedExecScenario::DenyLinux
+                    | PushedExecScenario::SavedRuleWithSlashTmp(_)
                     | PushedExecScenario::ElevatedPowerShell => {
                         panic!("completed remote PowerShell must not read a remote process")
                     }
@@ -862,7 +940,8 @@ async fn serve_exec_with_pushed_events(
 #[test_case(PushedExecScenario::CodexPathDisabledFeature, ManagedNetworkScenario::None, false ; "disabled_codex_path_preserves_original_login_command")]
 #[test_case(PushedExecScenario::CodexPathWithExplicitOverride, ManagedNetworkScenario::None, false ; "explicit_path_override_preserves_original_login_command")]
 #[test_case(PushedExecScenario::UnusableCodexPath, ManagedNetworkScenario::None, false ; "unusable_codex_path_preserves_requested_login_shell")]
-#[test_case(PushedExecScenario::DirectDenied, ManagedNetworkScenario::None, false ; "direct_sandbox_denial")]
+#[test_case(PushedExecScenario::DirectDenied { output_closed: false }, ManagedNetworkScenario::None, false ; "direct_sandbox_denial")]
+#[test_case(PushedExecScenario::DirectDenied { output_closed: true }, ManagedNetworkScenario::None, false ; "direct_sandbox_denial_with_closed_output")]
 #[test_case(PushedExecScenario::LegacyExit, ManagedNetworkScenario::None, false ; "legacy_exit_metadata")]
 #[test_case(PushedExecScenario::ReplayGap, ManagedNetworkScenario::None, false ; "truncated_event_replay")]
 #[test_case(PushedExecScenario::Complete, ManagedNetworkScenario::Enabled { policy_callbacks: true }, false ; "managed_network_uses_executor_proxy_launch")]
@@ -880,6 +959,10 @@ async fn serve_exec_with_pushed_events(
 #[cfg_attr(not(windows), test_case(PushedExecScenario::DenyOldLinuxWithRoot(FileSystemAccessMode::Deny), ManagedNetworkScenario::None, false ; "old_linux_deny_read_keeps_root_deny_unchanged"))]
 #[cfg_attr(not(windows), test_case(PushedExecScenario::DenyOldLinuxWithRoot(FileSystemAccessMode::Write), ManagedNetworkScenario::None, false ; "device_only_linux_deny_read_rejects_unchanged_writable_root_metadata"))]
 #[cfg_attr(not(windows), test_case(PushedExecScenario::DenyLinux, ManagedNetworkScenario::None, false ; "linux_deny_read_allows_approved_escalation"))]
+#[test_case(PushedExecScenario::SavedRuleWithSlashTmp(SavedRuleExecutor::OldLinux), ManagedNetworkScenario::None, false ; "saved_escalation_with_slash_tmp_denial_keeps_baseline_on_old_linux")]
+#[test_case(PushedExecScenario::SavedRuleWithSlashTmp(SavedRuleExecutor::Linux), ManagedNetworkScenario::None, false ; "saved_escalation_with_slash_tmp_denial_reviews_and_widens_on_linux")]
+#[test_case(PushedExecScenario::SavedRuleWithSlashTmp(SavedRuleExecutor::Windows), ManagedNetworkScenario::None, true ; "saved_escalation_with_slash_tmp_denial_bypasses_on_windows")]
+#[test_case(PushedExecScenario::SavedRuleWithSlashTmp(SavedRuleExecutor::OldWindows), ManagedNetworkScenario::None, true ; "saved_escalation_with_slash_tmp_denial_bypasses_on_legacy_windows")]
 #[test_case(PushedExecScenario::ElevatedPowerShell, ManagedNetworkScenario::None, true ; "windows_elevated_powershell_disables_profile")]
 #[cfg_attr(not(windows), test_case(PushedExecScenario::RejectedLongWindowsDangerousCommand, ManagedNetworkScenario::None, true ; "remote_windows_dangerous_command_rejection_is_bounded"))]
 #[cfg_attr(not(windows), test_case(PushedExecScenario::SandboxedInterceptedPatch, ManagedNetworkScenario::None, true ; "foreign_windows_intercepted_patch_is_sandboxed"))]
@@ -925,6 +1008,11 @@ async fn exec_command_consumes_pushed_remote_process_events(
             policy_callbacks: true
         }
     );
+    let saved_rule = if let PushedExecScenario::SavedRuleWithSlashTmp(target) = scenario {
+        Some(target)
+    } else {
+        None
+    };
     let deny_read = matches!(
         scenario,
         PushedExecScenario::DenyWin
@@ -932,6 +1020,7 @@ async fn exec_command_consumes_pushed_remote_process_events(
             | PushedExecScenario::DenyOldLinux
             | PushedExecScenario::DenyOldLinuxWithRoot(_)
             | PushedExecScenario::DenyLinux
+            | PushedExecScenario::SavedRuleWithSlashTmp(_)
     );
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let server = start_mock_server().await;
@@ -989,6 +1078,7 @@ async fn exec_command_consumes_pushed_remote_process_events(
                     PushedExecScenario::CodexPath
                     | PushedExecScenario::CodexPathDefaultFeature
                     | PushedExecScenario::CodexPathDisabledFeature => "sh -c 'command -v rg'".to_string(),
+                    PushedExecScenario::DirectDenied { .. } => "sh probe.sh --token private-value".to_string(),
                     _ => "pwd".to_string(),
                 },
                 "tty": output_after_yield,
@@ -1051,15 +1141,31 @@ async fn exec_command_consumes_pushed_remote_process_events(
             ev_completed("resp-drained"),
         ]));
     }
+    if let Some(target) = saved_rule {
+        wiremock::Mock::given(wiremock::matchers::header("x-openai-subagent", "guardian"))
+            .respond_with(core_test_support::responses::sse_response(sse(vec![
+                ev_assistant_message("guardian", r#"{"outcome":"allow"}"#),
+                ev_completed("guardian"),
+            ])))
+            .expect(u64::from(target == SavedRuleExecutor::Linux))
+            .mount(&server)
+            .await;
+    }
     let response_mock = mount_sse_sequence(&server, responses).await;
     let exec_server_url = format!("ws://{}", listener.local_addr()?);
-    let process_started = Arc::new(AtomicBool::new(false));
+    let process_start_ms = Arc::new(OnceLock::new());
+    let windows_backend = match (scenario, foreign_cwd) {
+        (PushedExecScenario::ElevatedPowerShell, true) => Some("windowsRestrictedToken"),
+        (PushedExecScenario::Complete, true) => Some("windowsMxc"),
+        _ => None,
+    };
     let output_ready = Arc::new(tokio::sync::Notify::new());
     let drain_read_ready = Arc::new(tokio::sync::Notify::new());
     let exec_server = tokio::spawn(serve_exec_with_pushed_events(
         listener,
         scenario,
-        Arc::clone(&process_started),
+        Arc::clone(&process_start_ms),
+        windows_backend,
         Arc::clone(&output_ready),
         Arc::clone(&drain_read_ready),
     ));
@@ -1149,6 +1255,16 @@ timeout = 900
     }
     let mut builder = builder.with_config(move |config| {
         config.project_doc_max_bytes = 0;
+        if saved_rule.is_some() {
+            config.approvals_reviewer = ApprovalsReviewer::AutoReview;
+            let dir = config.codex_home.join("rules");
+            fs::create_dir_all(&dir).expect("create rules directory");
+            fs::write(
+                dir.join("default.rules"),
+                r#"prefix_rule(pattern=["codex-deny-read-escalation-test"], decision="allow")"#,
+            )
+            .expect("write allow rule");
+        }
         if matches!(scenario, PushedExecScenario::CodexPathDisabledFeature) {
             config
                 .features
@@ -1182,6 +1298,15 @@ timeout = 900
 
     let turn_permission_profile = if managed_network_configured {
         test.session_configured.permission_profile.clone()
+    } else if saved_rule.is_some() {
+        let mut filesystem = FileSystemSandboxPolicy::read_only();
+        filesystem.entries.push(FileSystemSandboxEntry::new(
+            FileSystemPath::Special {
+                value: FileSystemSpecialPath::SlashTmp,
+            },
+            FileSystemAccessMode::Deny,
+        ));
+        PermissionProfile::from_runtime_permissions(&filesystem, NetworkSandboxPolicy::Enabled)
     } else if deny_read {
         let mut filesystem = FileSystemSandboxPolicy::read_only();
         if let PushedExecScenario::DenyOldLinuxWithRoot(access) = scenario {
@@ -1320,6 +1445,7 @@ timeout = 900
         )
         .await?;
     let mut saw_exec_command_begin = false;
+    let mut item_started_at_ms = None;
     let mut exec_command_begin_command = None;
     let mut saw_patch_denial_approval = false;
     let mut command_end = None;
@@ -1345,7 +1471,16 @@ timeout = 900
                 .context("turn should complete")??
                 .msg;
             match event {
+                EventMsg::ItemStarted(event) if event.item.id() == CALL_ID => {
+                    item_started_at_ms = Some(event.started_at_ms);
+                }
                 EventMsg::ExecCommandBegin(event) if event.call_id == CALL_ID => {
+                    if windows_backend.is_some() {
+                        let received_at_ms = *process_start_ms.get().expect("process/start");
+                        let started_at_ms = item_started_at_ms.expect("command ItemStarted");
+                        assert!((1..=received_at_ms).contains(&started_at_ms));
+                        assert_eq!(event.started_at_ms, started_at_ms);
+                    }
                     saw_exec_command_begin = true;
                     exec_command_begin_command = Some(event.command);
                     if cancel_after_exit || output_after_yield || terminate_initial_collection {
@@ -1454,8 +1589,10 @@ timeout = 900
     }
     if wait_for_end {
         assert_eq!(
-            command_end.map(|end| (end.exit_code, end.aggregated_output)),
-            Some((0, COMPLETE_OUTPUT.to_string()))
+            command_end
+                .as_ref()
+                .map(|end| (end.exit_code, end.aggregated_output.as_str())),
+            Some((0, COMPLETE_OUTPUT))
         );
         assert!(test.codex.list_background_terminals().await.is_empty());
     }
@@ -1473,7 +1610,7 @@ timeout = 900
                 .expect("upgrade rejection should include output")
                 .contains("upgrade the exec-server")
         );
-        assert!(!process_started.load(Ordering::SeqCst));
+        assert!(process_start_ms.get().is_none());
         exec_server.abort();
         return Ok(());
     }
@@ -1712,7 +1849,16 @@ timeout = 900
             json!(["/bin/zsh", "-lc", "pwd"])
         );
     }
-    if foreign_cwd {
+    let windows_rule = matches!(
+        saved_rule,
+        Some(SavedRuleExecutor::Windows | SavedRuleExecutor::OldWindows)
+    );
+    if windows_rule {
+        assert_eq!(
+            exec_server_result.process_start["params"]["sandbox"],
+            Value::Null
+        );
+    } else if foreign_cwd {
         let params = &exec_server_result.process_start["params"];
         assert_eq!(params["cwd"], "file:///C:/workspace");
         assert_eq!(params["sandbox"]["cwd"], "file:///C:/workspace");
@@ -1734,7 +1880,7 @@ timeout = 900
             assert_eq!(params["sandbox"]["windowsSandboxLevel"], "restricted-token");
         }
     }
-    if deny_read {
+    if deny_read && !windows_rule {
         let params = &exec_server_result.process_start["params"];
         let params: ExecParams = serde_json::from_value(params.clone())?;
         let sandbox = params.sandbox.context("sandbox with denied reads")?;
@@ -1743,7 +1889,9 @@ timeout = 900
         let policy = policy.materialize_project_roots_with_path_uris(context.workspace_roots);
         if matches!(
             scenario,
-            PushedExecScenario::DenyWinUnchanged | PushedExecScenario::DenyOldLinuxWithRoot(_)
+            PushedExecScenario::DenyWinUnchanged
+                | PushedExecScenario::DenyOldLinuxWithRoot(_)
+                | PushedExecScenario::SavedRuleWithSlashTmp(SavedRuleExecutor::OldLinux)
         ) {
             let baseline = turn_permission_profile.file_system_sandbox_policy();
             assert_eq!(
@@ -1755,8 +1903,13 @@ timeout = 900
             let matcher =
                 ReadDenyMatcher::from_context(&policy, &context).context("denied reads")?;
             assert!(policy.can_write_path(&context.cwd.join("../outside")?, &context));
+            let denied_paths: &[&str] = if saved_rule.is_some() {
+                &["/tmp/secret"]
+            } else {
+                &["secret.txt", "private.token"]
+            };
             for root in context.workspace_roots {
-                for path in ["secret.txt", "private.token"] {
+                for path in denied_paths {
                     assert!(matcher.is_read_denied_uri(&root.join(path)?, &context));
                 }
             }
@@ -1926,6 +2079,7 @@ timeout = 900
         | PushedExecScenario::DenyOldLinux
         | PushedExecScenario::DenyOldLinuxWithRoot(_)
         | PushedExecScenario::DenyLinux
+        | PushedExecScenario::SavedRuleWithSlashTmp(_)
         | PushedExecScenario::CodexPath
         | PushedExecScenario::CodexPathDefaultFeature
         | PushedExecScenario::CodexPathDisabledFeature
@@ -1941,9 +2095,17 @@ timeout = 900
         PushedExecScenario::RejectedLongWindowsDangerousCommand => {
             unreachable!("dangerous command returned early")
         }
-        PushedExecScenario::DirectDenied => {
-            assert!(!saw_exec_command_begin);
-            assert!(output.contains("Process exited with code 1"));
+        PushedExecScenario::DirectDenied { output_closed } => {
+            let code = if output_closed { 0 } else { 1 };
+            let end = command_end.context("denied command was lost")?;
+            assert_eq!(end.command, ["/bin/zsh", "-lc", "[REDACTED_SECRET]"]);
+            assert_eq!(exec_command_begin_command.as_ref(), Some(&end.command));
+            assert_eq!(
+                (end.status, end.exit_code, end.aggregated_output.as_str()),
+                (ExecCommandStatus::Failed, code, "Command denied by sandbox")
+            );
+            assert!(output.contains(DENIED_OUTPUT));
+            assert!(output.contains(&format!("Process exited with code {code}")));
             assert_eq!(process_read_requests, 0, "unexpected compatibility read");
         }
         PushedExecScenario::SandboxedInterceptedPatch
@@ -1957,7 +2119,11 @@ timeout = 900
             unreachable!("unsandboxed intercepted patch returned early")
         }
         PushedExecScenario::LegacyExit => {
-            assert!(!saw_exec_command_begin);
+            assert!(saw_exec_command_begin);
+            assert_eq!(
+                command_end.map(|end| (end.status, end.exit_code)),
+                Some((ExecCommandStatus::Failed, 1))
+            );
             assert!(output.contains("Process exited with code 1"));
             assert_eq!(process_read_requests, 1, "expected compatibility read");
         }

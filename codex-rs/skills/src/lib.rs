@@ -28,6 +28,7 @@ pub use mentions::ToolMentions;
 pub use mentions::app_id_from_path;
 pub use mentions::extract_tool_mentions;
 pub use mentions::extract_tool_mentions_with_sigil;
+pub use mentions::mention_sections;
 pub use mentions::normalize_skill_path;
 pub use mentions::plugin_config_name_from_path;
 pub use mentions::tool_kind_for_path;
@@ -54,6 +55,9 @@ use std::hash::Hash;
 use std::hash::Hasher;
 
 use thiserror::Error;
+
+/// The bundled settings skill is offered only when its tools are enabled.
+pub const SETTINGS_SKILL_NAME: &str = "match-settings-to-the-task";
 
 const SYSTEM_SKILLS_DIR: Dir = include_dir::include_dir!("$CARGO_MANIFEST_DIR/src/assets/samples");
 

@@ -70,14 +70,11 @@ fn test_exec_request(
     env: HashMap<String, String>,
 ) -> ExecRequest {
     let permission_profile = turn.permission_profile();
-    let network = None;
     let arg0 = None;
     ExecRequest::new(
         command,
         cwd,
         env,
-        network,
-        /*network_environment_id*/ None,
         ExecExpiration::DefaultTimeout,
         ExecCapturePolicy::ShellTool,
         SandboxType::None,
@@ -102,7 +99,8 @@ async fn exec_command_with_tty(
     tty: bool,
 ) -> Result<ExecCommandToolOutput, UnifiedExecError> {
     let manager = &session.services.unified_exec_manager;
-    let process_id = manager.allocate_process_id().await;
+    let reservation = manager.reserve_process_id().await;
+    let process_id = reservation.id;
     #[allow(deprecated)]
     let cwd = workdir
         .as_ref()
@@ -117,14 +115,16 @@ async fn exec_command_with_tty(
                 &request,
                 /*tool_ctx*/ None,
                 codex_sandboxing::WindowsSandboxProxySettingsMode::Reconcile,
-                /*network_policy_decider*/ None,
+                codex_exec_server::ExecStartOptions::default(),
                 tty,
                 turn.initial_environments
-                    .primary()
+                    .resolve_env(/*target*/ None)
                     .expect("turn environment")
                     .environment()
                     .as_ref(),
             )
+            .await?
+            .check_for_early_sandbox_denial()
             .await?,
     );
     let context = UnifiedExecContext::new(
@@ -148,7 +148,7 @@ async fn exec_command_with_tty(
             environment_id: codex_exec_server::LOCAL_ENVIRONMENT_ID.to_string(),
             permissions: TerminalPermissions::for_launch(
                 turn.initial_environments
-                    .primary()
+                    .resolve_env(/*target*/ None)
                     .expect("turn environment"),
                 turn,
                 TerminalSandboxSource::Native,
@@ -186,7 +186,7 @@ async fn exec_command_with_tty(
     let response_process_id = if process_started_alive && !has_exited {
         Some(process_id)
     } else {
-        manager.release_process_id(process_id).await;
+        manager.release_process(process_id, &process).await;
         None
     };
     if response_process_id.is_some()
@@ -304,6 +304,7 @@ async fn blocking_terminate_unified_process(
             },
             OutputDrainPolicy::WaitForOutputClosure,
         )
+        .check_for_early_sandbox_denial()
         .await?,
     ))
 }
@@ -447,6 +448,87 @@ async fn multi_unified_exec_sessions() -> anyhow::Result<()> {
         "session should preserve state"
     );
 
+    Ok(())
+}
+
+#[test_case::test_case(false; "denied after clearing terminals")]
+#[test_case::test_case(true; "cancelled during approval")]
+#[tokio::test]
+async fn failed_launch_releases_only_its_own_id(drop_launch: bool) -> anyhow::Result<()> {
+    use crate::session::tests::make_session_and_context_with_rx;
+    use crate::state::ActiveTurn;
+    use crate::tools::handlers::unified_exec::preparation::ExecCommandLifetime;
+    use crate::tools::handlers::unified_exec::preparation::ParsedExecCommand;
+    use codex_protocol::protocol::EventMsg;
+    use codex_protocol::protocol::ReviewDecision;
+
+    skip_if_sandbox!(Ok(()));
+    let (session, turn, events) = make_session_and_context_with_rx().await;
+    *session.active_turn.lock().await = Some(ActiveTurn::default());
+    let manager = &session.services.unified_exec_manager;
+    let context = UnifiedExecContext::new(
+        Arc::clone(&session),
+        crate::session::step_context::StepContext::for_test(Arc::clone(&turn)),
+        CancellationToken::new(),
+        "pending".to_string(),
+    );
+    let environment = turn.initial_environments.resolve_env(/*target*/ None)?;
+    let prepared = ParsedExecCommand::parse(
+        r#"{"cmd":"echo pending","sandbox_permissions":"require_escalated","justification":"test"}"#,
+        &session,
+        &context.step_context,
+        environment,
+    )?.prepare(ExecCommandLifetime::Interactive)?;
+    let request = ExecCommandRequest {
+        prepared,
+        reservation: manager.reserve_process_id().await,
+        network: None,
+    };
+    let pending_id = request.reservation.id;
+    let mut launch = Box::pin(manager.exec_command(request, &context));
+
+    // Leave the first launch queued. In the denial case, reset deterministic
+    // numbering so the next command tries the same ID.
+    if !drop_launch {
+        session.close_unified_exec_processes().await;
+    }
+    let command = r#"read -r code && exit "$code""#;
+    let opened = exec_command(
+        &session, &turn, command, /*yield_time_ms*/ 250, /*workdir*/ None,
+    )
+    .await?;
+    let process_id = opened.process_id.expect("running terminal");
+
+    let approval_id = loop {
+        tokio::select! {
+            result = &mut launch => panic!("launch ended before approval: {result:?}"),
+            event = events.recv() => if let EventMsg::ExecApprovalRequest(approval) = event?.msg {
+                break approval.effective_approval_id();
+            }
+        }
+    };
+    if drop_launch {
+        drop(launch);
+        manager.startup_publications.close();
+        manager.startup_publications.wait().await;
+    } else {
+        session
+            .notify_approval(&approval_id, ReviewDecision::denied("test denial"))
+            .await;
+        let denied = launch.await.unwrap_err();
+        assert!(denied.to_string().contains("test denial"), "{denied}");
+    }
+
+    // A write can yield before the shell reads its input.
+    let mut response = write_stdin(&session, &turn, process_id, "42\n", MIN_YIELD_TIME_MS).await?;
+    while let Some(id) = response.process_id {
+        response = write_stdin(&session, &turn, id, "", MIN_EMPTY_YIELD_TIME_MS).await?;
+    }
+    assert_eq!(response.exit_code, Some(42));
+    assert_ne!(process_id, pending_id);
+    // A production draw of the first ID can now succeed.
+    let store = manager.process_store.lock().await;
+    assert!(store.try_reserve(pending_id).is_some());
     Ok(())
 }
 
@@ -595,7 +677,8 @@ async fn reusing_completed_process_returns_unknown_process() -> anyhow::Result<(
 async fn terminating_initial_exec_command_rechecks_initial_response_state() -> anyhow::Result<()> {
     let (session, turn) = test_session_and_turn().await;
     let manager = &session.services.unified_exec_manager;
-    let process_id = manager.allocate_process_id().await;
+    let reservation = manager.reserve_process_id().await;
+    let process_id = reservation.id;
     let (terminate_started_tx, mut terminate_started_rx) = watch::channel(false);
     let allow_terminate = Arc::new(Notify::new());
     let process = blocking_terminate_unified_process(
@@ -620,7 +703,7 @@ async fn terminating_initial_exec_command_rechecks_initial_response_state() -> a
             environment_id: codex_exec_server::LOCAL_ENVIRONMENT_ID.to_string(),
             permissions: TerminalPermissions::for_launch(
                 turn.initial_environments
-                    .primary()
+                    .resolve_env(/*target*/ None)
                     .expect("turn environment"),
                 &turn,
                 TerminalSandboxSource::Native,
@@ -684,8 +767,9 @@ async fn terminating_during_stdin_poll_returns_exited_response(
 ) -> anyhow::Result<()> {
     let (session, turn) = test_session_and_turn().await;
     let manager = &session.services.unified_exec_manager;
-    let process_id = manager.allocate_process_id().await;
-    let (terminate_started_tx, _terminate_started_rx) = watch::channel(false);
+    let reservation = manager.reserve_process_id().await;
+    let process_id = reservation.id;
+    let (terminate_started_tx, mut terminate_started_rx) = watch::channel(false);
     let allow_terminate = Arc::new(Notify::new());
     let process = blocking_terminate_unified_process(
         process_id,
@@ -710,7 +794,7 @@ async fn terminating_during_stdin_poll_returns_exited_response(
             environment_id: codex_exec_server::LOCAL_ENVIRONMENT_ID.to_string(),
             permissions: TerminalPermissions::for_launch(
                 turn.initial_environments
-                    .primary()
+                    .resolve_env(/*target*/ None)
                     .expect("turn environment"),
                 &turn,
                 TerminalSandboxSource::Native,
@@ -764,10 +848,16 @@ async fn terminating_during_stdin_poll_returns_exited_response(
         entry.process = Arc::new(replacement);
         entry.call_id = "replacement".into();
     } else {
-        manager.release_process_id(process_id).await;
+        manager.release_process(process_id, &process).await;
     }
+    process.terminate_gracefully().await;
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        terminate_started_rx.wait_for(|started| *started),
+    )
+    .await??;
+    assert!(!process.cancellation_token().is_cancelled());
     allow_terminate.notify_one();
-    process.terminate_confirmed().await?;
 
     let output = tokio::time::timeout(Duration::from_secs(2), poll_task)
         .await
@@ -821,7 +911,7 @@ async fn completed_local_commands_preserve_exit_code(tty: bool) -> anyhow::Resul
                 cwd: cwd.clone(),
                 expiration: request.expiration,
                 capture_policy: request.capture_policy,
-                env: request.env,
+                env: shell_env(),
                 network: None,
                 network_environment_id: None,
                 sandbox_permissions: SandboxPermissions::UseDefault,
@@ -838,6 +928,7 @@ async fn completed_local_commands_preserve_exit_code(tty: bool) -> anyhow::Resul
             /*use_legacy_landlock*/ false,
         )
         .await?
+        .into_exec_request()
     } else {
         request
     };
@@ -849,7 +940,7 @@ async fn completed_local_commands_preserve_exit_code(tty: bool) -> anyhow::Resul
             &request,
             /*tool_ctx*/ None,
             codex_sandboxing::WindowsSandboxProxySettingsMode::Reconcile,
-            /*network_policy_decider*/ None,
+            codex_exec_server::ExecStartOptions::default(),
             tty,
             &environment,
         )
@@ -891,7 +982,7 @@ async fn unified_exec_uses_remote_exec_server_when_configured() -> anyhow::Resul
             &request,
             /*tool_ctx*/ None,
             codex_sandboxing::WindowsSandboxProxySettingsMode::Reconcile,
-            /*network_policy_decider*/ None,
+            codex_exec_server::ExecStartOptions::default(),
             /*tty*/ true,
             remote_test_env.environment(),
         )
@@ -949,7 +1040,7 @@ async fn stdin_approval_preserves_the_reviewed_terminal() -> anyhow::Result<()> 
         let entry = store.processes.get_mut(&process_id).unwrap();
         entry.permissions = TerminalPermissions::for_launch(
             turn.initial_environments
-                .primary()
+                .resolve_env(/*target*/ None)
                 .expect("turn environment"),
             &turn,
             TerminalSandboxSource::Native,
@@ -994,7 +1085,7 @@ async fn stdin_approval_preserves_the_reviewed_terminal() -> anyhow::Result<()> 
         .unwrap()
         .environment_id = turn
         .initial_environments
-        .primary()
+        .resolve_env(/*target*/ None)
         .unwrap()
         .selection
         .environment_id

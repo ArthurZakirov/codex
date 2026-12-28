@@ -14,6 +14,7 @@ use codex_config::config_toml::ConfigToml;
 use codex_features::Feature;
 use codex_features::FeatureConfigSource;
 use codex_features::FeatureOverrides;
+use codex_features::FeaturePolicy;
 use codex_features::FeatureToml;
 use codex_features::Features;
 use codex_features::RuntimeAuthMode;
@@ -45,14 +46,13 @@ pub(super) fn project_overrides_legacy_subagent_opt_out(layers: &ConfigLayerStac
     false
 }
 
-/// Wrapper around [`Features`] which enforces constraints defined in
-/// `FeatureRequirementsToml` and provides normalization to ensure constraints
-/// are satisfied. Constraints are enforced on construction and mutation of
-/// `ManagedFeatures`.
+/// Applies managed requirements and dependency normalization within the host's
+/// immutable feature policy, both at construction and on every mutation.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ManagedFeatures {
     value: ConstrainedWithSource<Features>,
     pinned_features: BTreeMap<Feature, bool>,
+    policy: FeaturePolicy,
 }
 
 impl Default for ManagedFeatures {
@@ -63,6 +63,7 @@ impl Default for ManagedFeatures {
                 /*source*/ None,
             ),
             pinned_features: BTreeMap::new(),
+            policy: FeaturePolicy::default(),
         }
     }
 }
@@ -72,10 +73,10 @@ impl ManagedFeatures {
         configured_features: Features,
         feature_requirements: Option<Sourced<FeatureRequirementsToml>>,
     ) -> std::io::Result<Self> {
-        Self::from_configured_with_optional_warnings(
+        Self::from_configured_with_warnings(
             configured_features,
             feature_requirements,
-            /*startup_warnings*/ None,
+            &mut Vec::new(),
         )
     }
 
@@ -86,43 +87,60 @@ impl ManagedFeatures {
         feature_requirements: Option<Sourced<FeatureRequirementsToml>>,
         startup_warnings: &mut Vec<String>,
     ) -> std::io::Result<Self> {
-        Self::from_configured_with_optional_warnings(
+        Self::from_configured_with_policy(
             configured_features,
             feature_requirements,
-            Some(startup_warnings),
+            startup_warnings,
+            FeaturePolicy::default(),
         )
     }
 
-    fn from_configured_with_optional_warnings(
+    pub(crate) fn from_configured_with_policy(
         configured_features: Features,
         feature_requirements: Option<Sourced<FeatureRequirementsToml>>,
-        startup_warnings: Option<&mut Vec<String>>,
+        startup_warnings: &mut Vec<String>,
+        policy: FeaturePolicy,
     ) -> std::io::Result<Self> {
         let (pinned_features, source) = match feature_requirements {
             Some(Sourced {
                 value: feature_requirements,
                 source,
             }) => (
-                parse_feature_requirements(feature_requirements, &source, startup_warnings),
+                parse_feature_requirements(
+                    feature_requirements,
+                    &source,
+                    policy,
+                    Some(startup_warnings),
+                ),
                 Some(source),
             ),
             None => (BTreeMap::new(), None),
         };
 
-        let normalized_features = normalize_candidate(configured_features, &pinned_features);
+        let normalized_features =
+            normalize_candidate(configured_features, &pinned_features, policy)?;
         validate_pinned_features(&normalized_features, &pinned_features, source.as_ref())?;
         Ok(Self {
             value: ConstrainedWithSource::new(Constrained::allow_any(normalized_features), source),
             pinned_features,
+            policy,
         })
+    }
+
+    pub fn feature_policy(&self) -> FeaturePolicy {
+        self.policy
     }
 
     pub fn get(&self) -> &Features {
         self.value.get()
     }
 
+    pub(crate) fn required_value(&self, feature: Feature) -> Option<bool> {
+        self.pinned_features.get(&feature).copied()
+    }
+
     fn normalize_and_validate(&self, candidate: Features) -> ConstraintResult<Features> {
-        let normalized = normalize_candidate(candidate, &self.pinned_features);
+        let normalized = normalize_candidate(candidate, &self.pinned_features, self.policy)?;
         self.value.can_set(&normalized)?;
         validate_pinned_features_constraint(
             &normalized,
@@ -160,8 +178,8 @@ impl ManagedFeatures {
             Feature::McpOAuthRefreshCoordination,
         ] {
             values.set_enabled(feature, next.enabled(feature));
-            if let Some(enabled) = next.pinned_features.get(&feature) {
-                refreshed.pinned_features.insert(feature, *enabled);
+            if let Some(enabled) = next.required_value(feature) {
+                refreshed.pinned_features.insert(feature, enabled);
             } else {
                 refreshed.pinned_features.remove(&feature);
             }
@@ -186,12 +204,16 @@ impl ManagedFeatures {
 #[cfg(test)]
 impl From<Features> for ManagedFeatures {
     fn from(features: Features) -> Self {
+        let policy = FeaturePolicy::default();
+        validate_feature_policy(&features, policy)
+            .expect("test features must satisfy the default policy");
         Self {
             value: ConstrainedWithSource::new(
                 Constrained::allow_any(features),
                 /*source*/ None,
             ),
             pinned_features: BTreeMap::new(),
+            policy,
         }
     }
 }
@@ -207,7 +229,11 @@ impl std::ops::Deref for ManagedFeatures {
 fn normalize_candidate(
     mut candidate: Features,
     pinned_features: &BTreeMap<Feature, bool>,
-) -> Features {
+    policy: FeaturePolicy,
+) -> ConstraintResult<Features> {
+    // A disabled pin must not silently hide an explicitly forbidden request.
+    validate_feature_policy(&candidate, policy)?;
+
     // Legacy user opt-outs selected the removed shell backend. Only managed
     // requirements may disable the remaining unified-exec implementation.
     if !pinned_features.contains_key(&Feature::UnifiedExec) {
@@ -218,7 +244,16 @@ fn normalize_candidate(
         candidate.set_enabled(*feature, *enabled);
     }
     candidate.normalize_dependencies();
-    candidate
+    // Neither a managed requirement nor a dependency may grant host access.
+    validate_feature_policy(&candidate, policy)?;
+    Ok(candidate)
+}
+
+fn validate_feature_policy(features: &Features, policy: FeaturePolicy) -> ConstraintResult<()> {
+    if let Some(feature) = policy.first_disallowed(features) {
+        return Err(ConstraintError::FeatureNotAllowed { key: feature.key() });
+    }
+    Ok(())
 }
 
 fn validate_pinned_features_constraint(
@@ -268,6 +303,7 @@ fn feature_requirements_display(feature_requirements: &BTreeMap<Feature, bool>) 
 fn parse_feature_requirements(
     feature_requirements: FeatureRequirementsToml,
     source: &RequirementSource,
+    policy: FeaturePolicy,
     mut startup_warnings: Option<&mut Vec<String>>,
 ) -> BTreeMap<Feature, bool> {
     let mut pinned_features = BTreeMap::new();
@@ -275,7 +311,14 @@ fn parse_feature_requirements(
         if key == Feature::Personality.key() || key == Feature::PluginDiscoveryPrefetch.key() {
             continue;
         }
-        if key == Feature::Worktrees.key() || key == Feature::RealtimeConversation.key() {
+        if [
+            Feature::AnalyticsPlanHistory.key(),
+            Feature::Worktrees.key(),
+            Feature::DeferEnvironmentContext.key(),
+            Feature::RealtimeConversation.key(),
+        ]
+        .contains(&key.as_str())
+        {
             push_feature_requirement_warning(
                 &mut startup_warnings,
                 format!(
@@ -330,6 +373,16 @@ fn parse_feature_requirements(
         );
     }
 
+    pinned_features.retain(|&feature, enabled| {
+        if !*enabled || policy.allows(feature) {
+            return true;
+        }
+        push_feature_requirement_warning(
+            &mut startup_warnings,
+            format!("Ignoring `features.{}` requirement from {source} because the host does not allow it.", feature.key()),
+        );
+        false
+    });
     pinned_features
 }
 
@@ -397,8 +450,8 @@ pub(crate) fn resolve_runtime_auth_mode(
 pub(crate) fn validate_explicit_feature_settings_in_config_toml(
     cfg: &ConfigToml,
     feature_requirements: Option<&Sourced<FeatureRequirementsToml>>,
+    policy: FeaturePolicy,
 ) -> std::io::Result<()> {
-    resolve_runtime_auth_mode(cfg, feature_requirements)?;
     let Some(Sourced {
         value: feature_requirements,
         source,
@@ -410,6 +463,7 @@ pub(crate) fn validate_explicit_feature_settings_in_config_toml(
     let pinned_features = parse_feature_requirements(
         feature_requirements.clone(),
         source,
+        policy,
         /*startup_warnings*/ None,
     );
     if pinned_features.is_empty() {
@@ -440,6 +494,7 @@ pub(crate) fn validate_explicit_feature_settings_in_config_toml(
 pub(crate) fn validate_feature_requirements_in_config_toml(
     cfg: &ConfigToml,
     feature_requirements: Option<&Sourced<FeatureRequirementsToml>>,
+    policy: FeaturePolicy,
 ) -> std::io::Result<()> {
     let configured_features = Features::from_sources(
         FeatureConfigSource {
@@ -449,5 +504,11 @@ pub(crate) fn validate_feature_requirements_in_config_toml(
         FeatureConfigSource::default(),
         FeatureOverrides::default(),
     );
-    ManagedFeatures::from_configured(configured_features, feature_requirements.cloned()).map(|_| ())
+    ManagedFeatures::from_configured_with_policy(
+        configured_features,
+        feature_requirements.cloned(),
+        &mut Vec::new(),
+        policy,
+    )
+    .map(|_| ())
 }

@@ -44,7 +44,9 @@ pub enum SlashCommand {
     Plan,
     Voice,
     Goal,
+    Persistent,
     Agents,
+    Dot,
     Side,
     Btw,
     Copy,
@@ -125,7 +127,7 @@ impl SlashCommand {
             SlashCommand::Status => "show current session configuration and token usage",
             SlashCommand::Cd => "change the current working directory",
             SlashCommand::Pwd => "show the current working directory",
-            SlashCommand::Usage => "view account usage or use a usage limit reset",
+            SlashCommand::Usage => "view ChatGPT account analytics",
             SlashCommand::DebugConfig => "show config layers and requirement sources for debugging",
             SlashCommand::Title => "configure which items appear in the terminal title",
             SlashCommand::Statusline => "configure which items appear in the status line",
@@ -143,7 +145,9 @@ impl SlashCommand {
             }
             SlashCommand::Plan => "switch to Plan mode",
             SlashCommand::Voice => "open Voice controls, replay, and configuration",
+            SlashCommand::Persistent => "enable persistent mode",
             SlashCommand::Goal => "set or view the goal for a long-running task",
+            SlashCommand::Dot => "open your Dot conversation",
             SlashCommand::Agents => "open the agent command center",
             SlashCommand::MultiAgents => "switch between this session's subagents",
             SlashCommand::Side | SlashCommand::Btw => "start a side conversation",
@@ -208,6 +212,8 @@ impl SlashCommand {
         matches!(
             self,
             SlashCommand::Copy
+                | SlashCommand::Archive
+                | SlashCommand::Dot
                 | SlashCommand::Agents
                 | SlashCommand::Export
                 | SlashCommand::Raw
@@ -227,7 +233,15 @@ impl SlashCommand {
     /// Whether dispatch needs thread state to validate this command before consuming its draft.
     /// The composer must defer busy-state rejection and draft clearing for these commands.
     pub(crate) fn requires_dispatch_validation(self) -> bool {
-        matches!(self, SlashCommand::Fork | SlashCommand::Review)
+        matches!(self, Self::Fork | Self::Review | Self::New | Self::Resume)
+    }
+
+    /// Commands the TUI can handle locally while disconnected from its app server.
+    pub(crate) fn available_when_disconnected(self) -> bool {
+        matches!(
+            self,
+            Self::Warnings | Self::Config | Self::Rc | Self::Feedback | Self::Quit | Self::Exit
+        )
     }
 
     /// Commands that do not require a writable current thread. The server must still be connected.
@@ -237,6 +251,7 @@ impl SlashCommand {
             SlashCommand::New
                 | SlashCommand::Clear
                 | SlashCommand::Resume
+                | SlashCommand::Dot
                 | SlashCommand::Agents
                 | SlashCommand::MultiAgents
                 | SlashCommand::Quit
@@ -255,20 +270,14 @@ impl SlashCommand {
     /// Whether this command can be run while a task is in progress.
     pub fn available_during_task(self) -> bool {
         match self {
-            SlashCommand::New
-            | SlashCommand::Delete
+            SlashCommand::Delete
             | SlashCommand::Fork
             | SlashCommand::Worktree
             | SlashCommand::Init
             | SlashCommand::Compact
             | SlashCommand::Recap
             | SlashCommand::Export
-            | SlashCommand::Keymap
-            | SlashCommand::Tui
-            | SlashCommand::Vim
             | SlashCommand::ElevateSandbox
-            | SlashCommand::Experimental
-            | SlashCommand::Memories
             | SlashCommand::Import
             | SlashCommand::Review
             | SlashCommand::Plan
@@ -279,13 +288,19 @@ impl SlashCommand {
             | SlashCommand::MemoryUpdate => false,
             SlashCommand::Diff
             | SlashCommand::Archive
+            | SlashCommand::New
             | SlashCommand::Resume
             | SlashCommand::Model
             | SlashCommand::Presets
             | SlashCommand::Daybreak
             | SlashCommand::Permissions
+            | SlashCommand::Keymap
+            | SlashCommand::Vim
+            | SlashCommand::Experimental
+            | SlashCommand::Memories
             | SlashCommand::Copy
             | SlashCommand::Raw
+            | SlashCommand::Tui
             | SlashCommand::Rename
             | SlashCommand::Mention
             | SlashCommand::Skills
@@ -301,6 +316,7 @@ impl SlashCommand {
             | SlashCommand::Stop
             | SlashCommand::App
             | SlashCommand::Goal
+            | SlashCommand::Persistent
             | SlashCommand::Voice
             | SlashCommand::Mcp
             | SlashCommand::Apps
@@ -316,8 +332,9 @@ impl SlashCommand {
             | SlashCommand::Btw => true,
             SlashCommand::Rollout => true,
             SlashCommand::TestApproval => true,
+            SlashCommand::Dot => true,
             SlashCommand::Agents | SlashCommand::MultiAgents => true,
-            SlashCommand::Config | SlashCommand::Theme | SlashCommand::Pets => false,
+            SlashCommand::Config | SlashCommand::Theme | SlashCommand::Pets => true,
         }
     }
 

@@ -69,6 +69,8 @@ pub struct ThreadSnapshot {
     pub created_at: i64,
     pub updated_at: i64,
     pub recency_at: Option<i64>,
+    pub(crate) section: Option<wire::ThreadSection>,
+    section_entered_at: Option<i64>,
     pub status: ThreadStatus,
     pub path: Option<String>,
     pub cwd: String,
@@ -249,7 +251,7 @@ impl Client {
     ///
     /// This is a mutation-capable RPC and is never retried. A timeout or disconnect
     /// can leave the thread loaded even though the caller did not receive settings.
-    /// Local rejection sends nothing; errors after dispatch leave the outcome unknown.
+    /// An explicit archived-thread rejection identifies a conversation that must be unarchived.
     pub async fn activate(&self, thread_id: &str) -> Result<ThreadActivation, MutationError> {
         if thread_id.trim().is_empty() {
             return Err(MutationError::InvalidRequest);
@@ -262,7 +264,27 @@ impl Client {
                 },
                 "/oaiproto.codex_app_server_backend.ThreadService/UpdateConfig",
             )
-            .await?;
+            .await
+            .map_err(|error| {
+                if let MutationError::OutcomeUnknown(Error::Rpc(status)) = &error
+                    && let Ok(details) = wire::ProtocolError::decode(status.details.clone())
+                    && let Some(prost_types::value::Kind::StructValue(data)) =
+                        details.data.and_then(|value| value.kind)
+                {
+                    let string = |key: &str| match data.fields.get(key)?.kind.as_ref()? {
+                        prost_types::value::Kind::StringValue(value) => Some(value.as_str()),
+                        _ => None,
+                    };
+                    if string("errorType") == Some("thread_archived")
+                        && string("threadId") == Some(thread_id)
+                    {
+                        return MutationError::ThreadArchived {
+                            thread_id: thread_id.to_owned(),
+                        };
+                    }
+                }
+                error
+            })?;
         let response = wire::UpdateConfigResponse::decode(bytes)
             .map_err(|_| MutationError::OutcomeUnknown(Error::InvalidResponse))?;
         let settings =
@@ -327,6 +349,11 @@ impl ThreadSnapshot {
     }
 
     fn try_from_wire(thread: wire::Thread, raw_protobuf: Bytes) -> Result<Self, Error> {
+        if let Some(section) = &thread.section
+            && (section.id.as_deref().is_none_or(str::is_empty) || section.name.is_none())
+        {
+            return Err(Error::InvalidResponse);
+        }
         Ok(Self {
             id: nonempty(thread.id)?,
             session_id: required(thread.session_id)?,
@@ -343,6 +370,8 @@ impl ThreadSnapshot {
             created_at: required(thread.created_at)?,
             updated_at: required(thread.updated_at)?,
             recency_at: thread.recency_at,
+            section: thread.section,
+            section_entered_at: thread.section_entered_at,
             status: parse_status(required(thread.status)?)?,
             path: thread.path,
             cwd: nonempty(thread.cwd)?,

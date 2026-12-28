@@ -82,7 +82,16 @@ async fn configured_log_directory_is_initialized_on_use_and_retries_after_failur
     let sqlite = SqliteConfig::new_for_testing(sqlite_home.as_path().abs());
     sqlite.is_nfs.set(/*value*/ true)?;
     let fallback_logs_path = sqlite.logs_db_path();
-    let sqlite = sqlite.with_local_logs_home(logs_home.clone());
+    let reloaded = SqliteConfig::new_for_testing(sqlite_home.join("other-workspace").abs())
+        .with_local_logs_home(logs_home.clone());
+    let journal = sqlite.state_db_path().with_extension("sqlite-journal");
+    let collision = reloaded.clone().with_local_logs_home(journal);
+    assert_eq!(
+        collision.with_state_home_from(&sqlite).unwrap_err().kind(),
+        std::io::ErrorKind::InvalidInput
+    );
+    let sqlite = reloaded.with_state_home_from(&sqlite)?;
+    assert_eq!(sqlite.home(), sqlite_home);
     sqlite.logs_is_nfs.set(/*value*/ false)?;
 
     // Opening unrelated state must not require the configured logs directory.
@@ -175,7 +184,7 @@ async fn configured_log_directory_lock_is_shared_by_reader_and_writer_config_clo
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[tokio::test]
 async fn sqlite_home_filesystem_probe_is_shared_by_clones_until_config_replacement()
 -> anyhow::Result<()> {
@@ -206,7 +215,7 @@ async fn sqlite_home_filesystem_probe_is_shared_by_clones_until_config_replaceme
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[tokio::test]
 async fn failed_sqlite_home_filesystem_probe_recovers_after_home_creation() -> anyhow::Result<()> {
     let sqlite_home = crate::runtime::test_support::unique_temp_dir();
@@ -272,7 +281,8 @@ async fn open_read_write_pool_initializes_fresh_database_settings() -> anyhow::R
         // Hold connections open so the assertions cover lazy pool connections too.
         let mut connections = Vec::new();
         let mut settings = Vec::new();
-        for _ in 0..5 {
+        let connection_count = usize::try_from(pool.options().get_max_connections())?;
+        for _ in 0..connection_count {
             let mut connection = pool.acquire().await?;
             let current: (String, i64, i64) = sqlx::query_as(
                 "SELECT journal_mode, auto_vacuum, synchronous
@@ -291,7 +301,7 @@ async fn open_read_write_pool_initializes_fresh_database_settings() -> anyhow::R
                     SqliteAutoVacuum::Incremental as i64,
                     if nfs { 3 } else { 1 },
                 );
-                5
+                connection_count
             ]
         );
         drop(connections);
@@ -411,7 +421,8 @@ async fn open_read_write_pool_preserves_delete_under_write_lock() -> anyhow::Res
     // Keep each acquired connection open to test connections that the pool initializes later.
     let mut connections = Vec::new();
     let mut settings = Vec::new();
-    for _ in 0..5 {
+    let connection_count = usize::try_from(pool.options().get_max_connections())?;
+    for _ in 0..connection_count {
         let mut connection = pool.acquire().await?;
         let journal: String = sqlx::query_scalar("PRAGMA journal_mode")
             .fetch_one(&mut *connection)
@@ -422,7 +433,7 @@ async fn open_read_write_pool_preserves_delete_under_write_lock() -> anyhow::Res
         settings.push((journal, synchronous));
         connections.push(connection);
     }
-    assert_eq!(settings, vec![("delete".to_string(), 3); 5]);
+    assert_eq!(settings, vec![("delete".to_string(), 3); connection_count]);
     drop(connections);
     sqlx::query("ROLLBACK").execute(&mut *lock_holder).await?;
     drop(lock_holder);

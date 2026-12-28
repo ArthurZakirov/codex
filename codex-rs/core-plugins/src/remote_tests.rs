@@ -5,6 +5,7 @@ use pretty_assertions::assert_eq;
 use wiremock::Mock;
 use wiremock::MockServer;
 use wiremock::ResponseTemplate;
+use wiremock::matchers::header;
 use wiremock::matchers::header_exists;
 use wiremock::matchers::method;
 use wiremock::matchers::path;
@@ -109,6 +110,7 @@ async fn remote_installed_plugins_paginate_across_all_scopes_without_download_ur
     Mock::given(method("GET"))
         .and(path("/backend-api/ps/plugins/installed"))
         .and(query_param_is_missing("scope"))
+        .and(query_param_is_missing("requiresExecutor"))
         .and(query_param("limit", "200"))
         .and(query_param_is_missing("includeDownloadUrls"))
         .and(query_param_is_missing("pageToken"))
@@ -122,6 +124,7 @@ async fn remote_installed_plugins_paginate_across_all_scopes_without_download_ur
     Mock::given(method("GET"))
         .and(path("/backend-api/ps/plugins/installed"))
         .and(query_param_is_missing("scope"))
+        .and(query_param_is_missing("requiresExecutor"))
         .and(query_param("limit", "200"))
         .and(query_param_is_missing("includeDownloadUrls"))
         .and(query_param("pageToken", "next page/+"))
@@ -163,13 +166,34 @@ async fn remote_installed_plugins_paginate_across_all_scopes_without_download_ur
     );
 }
 
-// Skipping display assets must survive pagination without requesting bundle downloads.
 #[tokio::test]
-async fn installed_plugins_skip_display_resolution_on_every_page() {
+async fn cloud_catalog_filters_account_installations_across_pages() {
     let server = MockServer::start().await;
+    let auth = CodexAuth::create_dummy_chatgpt_auth_for_testing();
+    let mut local = directory_plugin("plugins~local", "local");
+    local.release.requires_local_executor = Some(true);
+    let mut admin_disabled = directory_plugin("plugins~admin", "admin");
+    admin_disabled.availability = PluginAvailability::DisabledByAdmin;
+    let mut private = directory_plugin("plugins~private", "private");
+    private.scope = RemotePluginScope::User;
+    let mut plugins = [
+        (local, true),
+        (admin_disabled, true),
+        (directory_plugin("plugins~disabled", "disabled"), false),
+        (directory_plugin("plugins~cloud", "cloud"), true),
+        (private, true),
+    ]
+    .map(|(plugin, enabled)| {
+        let mut plugin = serde_json::to_value(plugin).unwrap();
+        plugin["enabled"] = serde_json::json!(enabled);
+        plugin
+    });
+    plugins[4]["release"]["requires_local_executor"] = serde_json::Value::Null;
     for (cursor, next_cursor) in [(None, Some("next page/+")), (Some("next page/+"), None)] {
         let mock = Mock::given(method("GET"))
             .and(path("/backend-api/ps/plugins/installed"))
+            .and(header("oai-product-sku", "codex"))
+            .and(header("chatgpt-account-id", auth.get_account_id().unwrap()))
             .and(query_param("includeDisplayAssets", "false"))
             .and(query_param_is_missing("includeDownloadUrls"));
         let mock = match cursor {
@@ -177,26 +201,27 @@ async fn installed_plugins_skip_display_resolution_on_every_page() {
             None => mock.and(query_param_is_missing("pageToken")),
         };
         mock.respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-            "plugins": [],
+            "plugins": if cursor.is_none() { &plugins[..3] } else { &plugins[3..] },
             "pagination": {"next_page_token": next_cursor},
         })))
-        .expect(1)
+        .expect(2)
         .mount(&server)
         .await;
     }
     let (config, selected_urls) =
         recording_remote_plugin_service_config(format!("{}/backend-api", server.uri()));
-    let auth = CodexAuth::create_dummy_chatgpt_auth_for_testing();
-
-    let plugins = fetch_remote_installed_plugins_with_display_assets(
-        &config,
-        Some(&auth),
-        InstalledPluginDisplayAssets::Skip,
-    )
-    .await
-    .expect("runtime metadata request succeeds");
-
-    assert_eq!(plugins, Vec::new());
+    let ids: Vec<_> = fetch_cloud_installed_plugin_marketplaces(&config, &auth)
+        .await
+        .unwrap()
+        .into_iter()
+        .flat_map(|marketplace| {
+            marketplace
+                .plugins
+                .into_iter()
+                .map(|plugin| plugin.remote_plugin_id)
+        })
+        .collect();
+    assert_eq!(ids, ["plugins~cloud", "plugins~private"]);
     assert_eq!(
         recorded_http_client_urls(&selected_urls),
         vec![
@@ -210,6 +235,15 @@ async fn installed_plugins_skip_display_resolution_on_every_page() {
             ),
         ]
     );
+    // The runtime skips display assets on every page but retains local installations.
+    let runtime = fetch_remote_installed_plugins_with_display_assets(
+        &config,
+        Some(&auth),
+        InstalledPluginDisplayAssets::Skip,
+    )
+    .await
+    .unwrap();
+    assert_eq!(runtime.len(), plugins.len());
 }
 
 #[tokio::test]
@@ -754,6 +788,41 @@ fn unknown_installation_policy_source_maps_to_none() {
 }
 
 #[test]
+fn release_ignores_only_duplicate_download_diagnostics() {
+    // Deserialize the raw response: a JSON Value would collapse duplicate keys.
+    let release = |extra: &str| {
+        serde_json::from_str::<RemotePluginReleaseResponse>(&format!(
+            r#"{{
+                "display_name": "Example", "description": "", "interface": {{}},
+                "id": "release", "bundle_download_url": "https://example.com/bundle",
+                "signing": {{"sha256":"digest","signature":"sig","key_id":"key","algorithm":"alg"}}
+                {extra}
+            }}"#
+        ))
+    };
+    let original = release("").unwrap();
+    let diagnosed = release(r#", "bundle_download_error": "url_unavailable""#).unwrap();
+    assert!(diagnosed.archive_download.bundle_download_error.is_some());
+    assert_eq!(
+        serde_json::to_value(diagnosed).unwrap(),
+        serde_json::to_value(&original).unwrap()
+    );
+    for diagnostics in [
+        r#", "bundle_download_error": false, "bundle_download_error": {}"#,
+        r#", "bundle_download_error": null, "bundle_download_error": "unsigned_blocked""#,
+        r#", "bundle_download_error": "unsigned_blocked", "bundle_download_error": "url_unavailable""#,
+    ] {
+        assert_eq!(release(diagnostics).unwrap(), original);
+    }
+    for field in ["id", "bundle_download_url", "signing"] {
+        assert!(
+            release(&format!(r#", "{field}": null"#)).is_err(),
+            "{field}"
+        );
+    }
+}
+
+#[test]
 fn scheduled_task_metadata_distinguishes_unavailable_from_empty() {
     let release = serde_json::json!({
         "display_name": "Example",
@@ -806,9 +875,11 @@ fn directory_plugin(id: &str, name: &str) -> RemotePluginDirectoryItem {
         eligible_plan_types: None,
         release: RemotePluginReleaseResponse {
             version: None,
+            requires_local_executor: None,
+            requires_executor: None,
             display_name: name.to_string(),
             description: String::new(),
-            bundle_download_url: None,
+            archive_download: RemotePluginArchiveDownload::default(),
             app_ids: Vec::new(),
             app_manifest: None,
             app_templates: Vec::new(),

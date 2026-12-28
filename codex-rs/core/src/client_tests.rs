@@ -12,12 +12,11 @@ use super::X_CODEX_PARENT_THREAD_ID_HEADER;
 use super::X_CODEX_TURN_METADATA_HEADER;
 use super::X_CODEX_WINDOW_ID_HEADER;
 use super::X_OPENAI_SUBAGENT_HEADER;
+use super::sampling_result_destination;
 use crate::AttestationContext;
 use crate::AttestationProvider;
 use crate::GenerateAttestationFuture;
 use crate::responses_metadata::CodexResponsesMetadata;
-use crate::responses_metadata::MAX_MCP_ATTRIBUTION_BYTES;
-use crate::responses_metadata::MCP_ATTRIBUTION_CLIENT_METADATA_KEY;
 use crate::test_support::TestCodexResponsesRequestKind;
 use crate::test_support::responses_metadata as test_responses_metadata;
 use base64::Engine;
@@ -50,9 +49,6 @@ use codex_protocol::ThreadId;
 use codex_protocol::auth::AuthMode;
 use codex_protocol::error::CodexErr;
 use codex_protocol::error::CodexErrorDetails;
-use codex_protocol::mcp::McpAttribution;
-use codex_protocol::mcp::McpAttributionSource;
-use codex_protocol::mcp::McpAttributionStatus;
 use codex_protocol::models::BaseInstructions;
 use codex_protocol::models::ContentItem;
 use codex_protocol::models::ExecutedToolCall;
@@ -69,7 +65,6 @@ use codex_protocol::openai_models::ReasoningEffortPreset;
 use codex_protocol::protocol::InternalSessionSource;
 use codex_protocol::protocol::SessionSource;
 use codex_protocol::protocol::SubAgentSource;
-use codex_protocol_test_support::uuid_v7_item_id_generator_for_test;
 use codex_rollout_trace::ExecutionStatus;
 use codex_rollout_trace::InferenceTraceAttempt;
 use codex_rollout_trace::InferenceTraceContext;
@@ -82,6 +77,8 @@ use codex_runtime_agent_instance::AgentHostAuthorization;
 use codex_runtime_agent_instance::RuntimeAuthManager;
 use codex_runtime_agent_instance::RuntimeRegistrationMetadata;
 use codex_runtime_agent_instance::RuntimeRole;
+use codex_thread_context_ids::ThreadContextIds;
+use codex_thread_context_ids_test_support::thread_context_ids;
 use codex_tools::JsonSchema;
 use codex_tools::ResponsesApiTool;
 use codex_tools::ToolSpec;
@@ -118,19 +115,20 @@ use wiremock::matchers::path;
 const TEST_INSTALLATION_ID: &str = "11111111-1111-4111-8111-111111111111";
 
 fn test_model_client(session_source: SessionSource) -> ModelClient {
-    test_model_client_with_thread_id(ThreadId::new(), session_source)
+    test_model_client_with_ids(ThreadId::new(), session_source, thread_context_ids())
 }
 
-fn test_model_client_with_thread_id(
+fn test_model_client_with_ids(
     thread_id: ThreadId,
     session_source: SessionSource,
+    context_ids: ThreadContextIds,
 ) -> ModelClient {
     let provider = create_oss_provider_with_base_url("https://example.com/v1", WireApi::Responses);
     ModelClient::new(
         codex_model_provider::create_model_provider(provider, /*auth_manager*/ None),
         AgentIdentityAuthPolicy::JwtOnly,
         thread_id,
-        uuid_v7_item_id_generator_for_test(),
+        context_ids,
         session_source,
         "test_originator".to_string(),
         /*model_verbosity*/ None,
@@ -152,6 +150,96 @@ fn test_model_client_with_thread_id(
 
 fn test_model_provider() -> SharedModelProvider {
     test_model_client(SessionSource::Cli).state.provider.clone()
+}
+
+#[tokio::test]
+async fn responses_follow_proxy_and_network_policy_changes_within_a_turn() {
+    use codex_client::HttpTransport;
+    use codex_http_client::DestinationPolicy;
+    use codex_http_client::NetworkPolicyController;
+    use codex_http_client::NetworkPolicyDenied;
+    use codex_http_client::cache_system_proxy_route_for_test;
+
+    core_test_support::skip_if_no_network!();
+    core_test_support::skip_if_sandbox!();
+    const CHILD: &str = "CODEX_TEST_FACTORY_CACHE_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let output = tokio::process::Command::new(std::env::current_exe().unwrap())
+            .arg("--exact")
+            .arg("client::tests::responses_follow_proxy_and_network_policy_changes_within_a_turn")
+            .env(CHILD, "1")
+            .env("HTTP_PROXY", "http://127.0.0.1:1")
+            .env("HTTPS_PROXY", "http://127.0.0.1:1")
+            .env("NO_PROXY", "127.0.0.1,localhost")
+            .env_remove("CODEX_CA_CERTIFICATE")
+            .env_remove("SSL_CERT_FILE")
+            .env_remove("SSL_CERT_DIR")
+            .output()
+            .await
+            .unwrap();
+        assert!(
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "{output:?}"
+        );
+        return;
+    }
+    let origin = MockServer::start().await;
+    let proxy = MockServer::start().await;
+    for (server, name) in [(&origin, "direct"), (&proxy, "proxy")] {
+        Mock::given(path("/responses"))
+            .respond_with(ResponseTemplate::new(/*status*/ 200).set_body_string(name))
+            .mount(server)
+            .await;
+    }
+    let mut setup = test_model_client(SessionSource::Cli)
+        .current_client_setup(super::ClientRouting::Workspace)
+        .await
+        .unwrap();
+    setup.api_provider.base_url = origin.uri();
+    let request = setup
+        .api_provider
+        .build_request(http::Method::POST, "/responses");
+    let mut cache = super::http_transport::ResponsesTransportCache::default();
+    let controller = NetworkPolicyController::default();
+    let policy = controller.policy();
+    assert!(controller.publish(policy.revision(), DestinationPolicy::Unrestricted));
+    let fixed = HttpClientFactory::new(OutboundProxyPolicy::RespectSystemProxy);
+    let routed = fixed.clone().with_network_policy(policy.clone());
+
+    // A fixed client must be replaced. A routed client resolves each send.
+    for factory in [fixed, routed] {
+        setup.http_client_factory = factory;
+        for (route, expected) in [(None, "direct"), (Some(proxy.uri()), "proxy")] {
+            cache_system_proxy_route_for_test(&request.url, route);
+            let (transport, _) = cache.for_request(&setup).await.unwrap();
+            let response = transport.execute(request.clone()).await.unwrap();
+            assert_eq!(response.body.as_ref(), expected.as_bytes());
+        }
+    }
+    cache_system_proxy_route_for_test(&request.url, /*proxy_url*/ None);
+    // Use an eligible route for the factory-key check. An uncached client
+    // would reject the restricted request even if the key ignored the policy.
+    setup.http_client_factory = HttpClientFactory::new(OutboundProxyPolicy::ReqwestDefault)
+        .with_network_policy(policy.clone());
+    let (original, _) = cache.for_request(&setup).await.unwrap();
+    original.execute(request.clone()).await.unwrap();
+    cache
+        .start_request()
+        .expect("cacheable route")
+        .send(())
+        .unwrap();
+    let restricted = policy.clone().restrict_to_endpoints(Default::default());
+    setup.http_client_factory = setup.http_client_factory.with_network_policy(restricted);
+    let (restricted, _) = cache.for_request(&setup).await.unwrap();
+    assert!(matches!(
+        restricted.execute(request.clone()).await,
+        Err(TransportError::Policy(NetworkPolicyDenied::Destination))
+    ));
+    controller.unavailable(policy.revision());
+    assert!(matches!(
+        original.execute(request).await,
+        Err(TransportError::Policy(NetworkPolicyDenied::Unavailable))
+    ));
 }
 
 #[test_case::test_case(None; "credential_auth")]
@@ -249,7 +337,14 @@ async fn workspace_routed_http_rejects_redirects_without_a_routing_header(
         }
         // Exercise the resolved route's redirect policy against loopback HTTP servers.
         setup.api_provider.base_url = origin.uri();
-        let transport = setup.http_transport("/responses").unwrap();
+        // Prime the same turn with a less restrictive redirect policy. The newly
+        // resolved workspace policy must take effect even if it needs no routing header.
+        let mut cache = super::http_transport::ResponsesTransportCache::default();
+        let redirects = setup.redirect_policy;
+        setup.redirect_policy = codex_login::default_client::ClientRedirectPolicy::Default;
+        cache.for_request(&setup).await.unwrap();
+        setup.redirect_policy = redirects;
+        let (transport, _) = cache.for_request(&setup).await.unwrap();
         let request = setup
             .api_provider
             .build_request(http::Method::POST, "/responses")
@@ -405,6 +500,50 @@ async fn client_setup_accepts_command_credential_refresh() {
     }
 }
 
+#[test_case::test_case(false; "http")]
+#[test_case::test_case(true; "websocket")]
+#[tokio::test]
+async fn saved_program_rejects_a_different_request_owner(websocket: bool) {
+    use crate::agent::helper_daybreak::turn::SavedProgramResolution;
+    use codex_protocol::turn_input::CyberAccessProgram;
+
+    let owner =
+        AuthManager::from_auth_for_testing(CodexAuth::create_dummy_chatgpt_auth_for_testing())
+            .auth_owner();
+    let prompt = Arc::new(Prompt {
+        cyber_access_program: Some(CyberAccessProgram::DaybreakBlue),
+        saved_program: Some(Arc::new(SavedProgramResolution::new(Ok(owner), "changed"))),
+        ..Default::default()
+    });
+    let (mut client, metadata) = websocket_prewarm_client("http://127.0.0.1:9");
+    let mut provider = client.state.provider.info().clone();
+    provider.supports_websockets = websocket;
+    provider.requires_openai_auth = true;
+    let other =
+        AuthManager::from_auth_for_testing(CodexAuth::create_dummy_chatgpt_auth_for_testing());
+    Arc::get_mut(&mut client.state).unwrap().provider =
+        create_model_provider(provider, Some(other));
+    let error = client
+        .new_session()
+        .stream(
+            &prompt,
+            &test_model_info(),
+            &test_session_telemetry(),
+            /*effort*/ None,
+            codex_protocol::config_types::ReasoningSummary::None,
+            /*service_tier*/ None,
+            &metadata,
+            &InferenceTraceContext::disabled(),
+        )
+        .await
+        .err()
+        .expect("reject before sending the request");
+    assert!(
+        matches!(error.details(), CodexErrorDetails::TurnAborted),
+        "{error}"
+    );
+}
+
 #[tokio::test]
 async fn client_setup_rebuilds_chatgpt_refresh_but_rejects_account_switches() {
     for (user, workspace, expected_calls) in [
@@ -446,12 +585,38 @@ async fn client_setup_rebuilds_chatgpt_refresh_but_rejects_account_switches() {
             .current_client_setup(super::ClientRouting::ConfiguredProvider)
             .await;
         if expected_calls == 2 {
-            let setup = result.unwrap();
+            let mut setup = result.unwrap();
             let mut headers = http::HeaderMap::new();
             setup.api_auth.add_auth_headers(&mut headers).unwrap();
             assert_eq!(
                 headers.get(http::header::AUTHORIZATION).unwrap(),
                 &format!("Bearer {refreshed_token}")
+            );
+            let empty = http::HeaderMap::new();
+            // A configured provider using the same ChatGPT credentials cannot receive results.
+            assert_eq!(
+                sampling_result_destination(&setup, /*include_internal*/ true, &empty),
+                None
+            );
+            setup.api_provider.base_url = codex_model_provider_info::CHATGPT_CODEX_BASE_URL.into();
+            for (internal, response_headers, owner) in [
+                (true, &empty, setup.auth_owner.clone()),
+                (false, &empty, None),
+                (true, &headers, None),
+            ] {
+                assert_eq!(
+                    sampling_result_destination(&setup, internal, response_headers)
+                        .map(|destination| destination.owner),
+                    owner
+                );
+            }
+            setup.api_provider.headers.insert(
+                "openai-organization",
+                http::HeaderValue::from_static("another-organization"),
+            );
+            assert_eq!(
+                sampling_result_destination(&setup, /*include_internal*/ true, &empty),
+                None,
             );
             assert_eq!(setup.auth.unwrap().get_token().unwrap(), refreshed_token);
             assert_eq!(
@@ -555,7 +720,7 @@ async fn responses_request_includes_internal_metadata_for_provider_grant_or_firs
     for id in ["first", "second"] {
         let call = ToolCall {
             tool_name: codex_tools::ToolName::plain("mcp__apps__read"),
-            call_id: id.to_string(),
+            call_id: id.into(),
             payload: ToolPayload::Function {
                 arguments: json!({"query": id}).to_string(),
             },
@@ -573,7 +738,7 @@ async fn responses_request_includes_internal_metadata_for_provider_grant_or_firs
         recorder.attach_direct_call_to_output(
             &mut item,
             Some((recorded, permit)),
-            &session.item_id_generator,
+            &session.context_ids,
         );
         outputs.push(item);
     }
@@ -618,29 +783,17 @@ async fn responses_request_includes_internal_metadata_for_provider_grant_or_firs
         "private": { "resource": "raw-result-metadata" },
     })));
     let without_raw_metadata = output_with_tool_result_metadata(ToolResultMetadata::default());
-    let attribution = McpAttribution {
-        status: McpAttributionStatus::Complete,
-        error_reason: None,
-        sources: vec![McpAttributionSource {
-            connector_id: Some("connector_example".to_string()),
-            plugin_id: Some("example@openai-bundled".to_string()),
-            server_name: "codex_apps".to_string(),
-            tool_name: "search".to_string(),
-            first_turn_id: "turn_123".to_string(),
-        }],
-    };
     let prompt = Prompt {
         input: vec![output.clone(), omitted_output.clone()],
         ..Default::default()
     };
-    let mut responses_metadata = test_responses_metadata_for_client(
+    let responses_metadata = test_responses_metadata_for_client(
         &client,
         /*turn_id*/ None,
         format!("{}:0", client.state.thread_id),
         /*parent_thread_id*/ None,
         TestCodexResponsesRequestKind::Turn,
     );
-    responses_metadata.mcp_attribution = Some(attribution.clone());
     for (provider_grant, base_url, allowed) in [
         (false, "https://api.openai.com/v1", true),
         (false, "https://chatgpt.com/backend-api/codex", true),
@@ -687,23 +840,17 @@ async fn responses_request_includes_internal_metadata_for_provider_grant_or_firs
                 "resolved endpoint: {base_url}, responses_lite: {responses_lite}",
             );
             let expected_wire_input = serde_json::to_value(&request.input)?;
+            let http_request = serde_json::to_value(&request)?;
+            assert_eq!(http_request["input"], expected_wire_input);
             assert_eq!(
-                serde_json::to_value(&request)?["input"],
-                expected_wire_input
-            );
-            let expected_json = allowed
-                .then(|| serde_json::to_string(&attribution).map(serde_json::Value::String))
-                .transpose()?;
-            assert_eq!(
-                serde_json::to_value(&request)?
-                    .get("client_metadata")
-                    .and_then(|metadata| metadata.get(MCP_ATTRIBUTION_CLIENT_METADATA_KEY)),
-                expected_json.as_ref(),
+                http_request["client_metadata"]["originator"],
+                "test_originator"
             );
             let ws_client_metadata = client.build_ws_client_metadata(
                 &responses_metadata,
                 include_internal,
                 responses_lite,
+                /*session_attribution_route_allowed*/ true,
             );
             let ws_request = codex_api::ResponseCreateWsRequest {
                 client_metadata: Some(ws_client_metadata),
@@ -712,69 +859,12 @@ async fn responses_request_includes_internal_metadata_for_provider_grant_or_firs
             let ws_request = serde_json::to_value(ws_request)?;
             assert_eq!(ws_request["input"], expected_wire_input);
             assert_eq!(
-                ws_request
-                    .get("client_metadata")
-                    .and_then(|metadata| metadata.get(MCP_ATTRIBUTION_CLIENT_METADATA_KEY)),
-                expected_json.as_ref(),
-            );
-            assert!(
-                serde_json::to_value(&request)?
-                    .get("mcp_attribution")
-                    .is_none()
+                ws_request["client_metadata"]["originator"],
+                "test_originator"
             );
             assert_eq!(prompt.input, vec![output.clone(), omitted_output.clone()]);
         }
     }
-    responses_metadata.mcp_attribution = Some(McpAttribution {
-        status: McpAttributionStatus::AttributionError,
-        error_reason: Some(
-            codex_protocol::mcp::McpAttributionErrorReason::HistoryMissingCheckpoint,
-        ),
-        sources: attribution.sources.clone(),
-    });
-    let request = client.build_responses_request(
-        &prompt,
-        &test_model_info(),
-        /*effort*/ None,
-        codex_protocol::config_types::ReasoningSummary::None,
-        /*service_tier*/ None,
-        &responses_metadata,
-        /*include_internal*/ true,
-    )?;
-    assert_eq!(
-        request
-            .client_metadata
-            .as_ref()
-            .and_then(|metadata| metadata.get(MCP_ATTRIBUTION_CLIENT_METADATA_KEY))
-            .map(|value| serde_json::from_str::<serde_json::Value>(value))
-            .transpose()?,
-        Some(json!({
-            "status": "attribution_error",
-            "sources": attribution.sources,
-            "error_reason": "history_missing_checkpoint",
-        })),
-    );
-
-    let mut oversized_attribution = attribution;
-    oversized_attribution.sources[0].tool_name = "a".repeat(MAX_MCP_ATTRIBUTION_BYTES);
-    responses_metadata.mcp_attribution = Some(oversized_attribution);
-    let request = client.build_responses_request(
-        &prompt,
-        &test_model_info(),
-        /*effort*/ None,
-        codex_protocol::config_types::ReasoningSummary::None,
-        /*service_tier*/ None,
-        &responses_metadata,
-        /*include_internal*/ true,
-    )?;
-    assert_eq!(
-        request.client_metadata.as_ref().and_then(|metadata| {
-            metadata
-                .get(MCP_ATTRIBUTION_CLIENT_METADATA_KEY)
-                .map(String::as_str)
-        }),
-        Some(r#"{"status":"attribution_error","error_reason":"payload_too_large"}"#),
-    );
     Ok(())
 }
 
@@ -1141,7 +1231,7 @@ async fn responses_http_preserves_raw_tool_metadata_for_openai_custom_endpoint()
 #[test_case::test_case(true; "responses_lite")]
 fn prefix_ids_track_thread_and_payload(responses_lite: bool) -> anyhow::Result<()> {
     let thread_id = ThreadId::new();
-    let client = test_model_client_with_thread_id(thread_id, SessionSource::Cli);
+    let client = test_model_client_with_ids(thread_id, SessionSource::Cli, thread_context_ids());
     let mut model = test_model_info();
     model.use_responses_lite = responses_lite;
     let instructions_index = usize::from(responses_lite);
@@ -1207,10 +1297,7 @@ fn prefix_ids_track_thread_and_payload(responses_lite: bool) -> anyhow::Result<(
         );
     }
 
-    let independent = build(
-        &test_model_client_with_thread_id(ThreadId::new(), SessionSource::Cli),
-        &prompt,
-    )?;
+    let independent = build(&test_model_client(SessionSource::Cli), &prompt)?;
     assert_ne!(
         independent.input[instructions_index].id(),
         changed_tools.input[instructions_index].id()
@@ -1445,7 +1532,9 @@ where
     }
 }
 
-fn started_inference_attempt(temp: &TempDir) -> anyhow::Result<InferenceTraceAttempt> {
+fn inference_trace_fixture(
+    temp: &TempDir,
+) -> anyhow::Result<(Arc<TraceWriter>, InferenceTraceAttempt)> {
     let writer = Arc::new(TraceWriter::create(
         temp.path(),
         "trace-1".to_string(),
@@ -1469,7 +1558,11 @@ fn started_inference_attempt(temp: &TempDir) -> anyhow::Result<InferenceTraceAtt
         "gpt-test".to_string(),
         "test-provider".to_string(),
     );
-    let attempt = inference_trace.start_attempt();
+    Ok((writer, inference_trace.start_attempt()))
+}
+
+fn started_inference_attempt(temp: &TempDir) -> anyhow::Result<InferenceTraceAttempt> {
+    let (writer, attempt) = inference_trace_fixture(temp)?;
     let request = json!({
         "model": "gpt-test",
         "input": [{
@@ -1487,6 +1580,66 @@ fn started_inference_attempt(temp: &TempDir) -> anyhow::Result<InferenceTraceAtt
     // Cancellation tests can start replaying as soon as this helper returns.
     writer.flush()?;
     Ok(attempt)
+}
+
+#[tokio::test]
+async fn prepared_prompt_trace_respects_connector_only_capture() -> anyhow::Result<()> {
+    let mut bound =
+        ExecutedToolCall::new("mcp__codex_apps__search".into(), json!({"query": "docs"}));
+    bound.set_tool_result_metadata(
+        ToolResultMetadata::default().with_result_id(Some(uuid::Uuid::new_v4())),
+    );
+    let unbound = ExecutedToolCall::new(
+        "exec_command".into(),
+        json!({"cmd": "unbound-shell-argument"}),
+    );
+    let mut item = ResponseItem::from(ResponseInputItem::CustomToolCallOutput {
+        call_id: "exec".into(),
+        name: None,
+        output: FunctionCallOutputPayload::from_text("done".into()),
+    });
+    item.append_executed_tool_calls(vec![unbound.clone(), bound.clone()]);
+    let prompt = Arc::new(Prompt {
+        input: vec![item],
+        ..Default::default()
+    });
+
+    for general in [false, true] {
+        let mut features = codex_features::Features::default();
+        features.enable(codex_features::Feature::ConnectorToolResultPassthrough);
+        if general {
+            features.enable(codex_features::Feature::ExecutedToolCallMetadata);
+        }
+        let mut client = test_model_client(SessionSource::Cli);
+        client.executed_tool_calls = Some(crate::tools::ExecutedToolCalls::new(
+            &features,
+            &codex_history::InitialHistory::New,
+        ));
+        let temp = TempDir::new()?;
+        let (writer, attempt) = inference_trace_fixture(&temp)?;
+        let prepared = client.prepared_prompt_for_trace(&attempt, &prompt);
+        attempt.record_started(br#"{"input":[]}"#, prepared, Vec::new(), || Ok(None));
+        writer.flush()?;
+        let rollout = replay_bundle(temp.path())?;
+        let payload = rollout
+            .raw_payloads
+            .values()
+            .find(|p| p.kind == RawPayloadKind::PreparedPrompt)
+            .expect("prepared prompt payload");
+        let recorded: serde_json::Value = serde_json::from_slice(
+            codex_rollout_trace::PayloadReader::new(temp.path()).read(payload)?,
+        )?;
+        let expected = if general {
+            json!([unbound, bound])
+        } else {
+            json!([bound])
+        };
+        assert_eq!(
+            recorded["input"][0]["internal_chat_message_metadata_passthrough"]["executed_tool_calls"],
+            expected
+        );
+    }
+    Ok(())
 }
 
 fn output_message(id: &str, text: &str) -> ResponseItem {
@@ -1599,6 +1752,498 @@ fn build_subagent_headers_sets_internal_memory_consolidation_label() {
     );
 }
 
+fn websocket_prewarm_client(uri: &str) -> (ModelClient, CodexResponsesMetadata) {
+    let mut client = test_model_client(SessionSource::Cli);
+    let mut provider = create_oss_provider_with_base_url(&format!("{uri}/v1"), WireApi::Responses);
+    provider.supports_websockets = true;
+    // Allow the handshake to stay in flight across a five-minute cooldown.
+    provider.websocket_connect_timeout_ms = Some(600_000);
+    Arc::get_mut(&mut client.state).unwrap().provider =
+        create_model_provider(provider, /*auth_manager*/ None);
+    let metadata = test_responses_metadata_for_client(
+        &client,
+        Some("turn-1"),
+        format!("{}:0", client.state.thread_id),
+        /*parent_thread_id*/ None,
+        TestCodexResponsesRequestKind::Prewarm,
+    );
+    (client, metadata)
+}
+
+#[tokio::test]
+async fn websocket_reconnect_preserves_only_the_current_http_owner_token() -> anyhow::Result<()> {
+    use core_test_support::responses;
+
+    core_test_support::skip_if_no_network!(Ok(()));
+    let server = responses::start_websocket_server_with_headers(vec![
+        responses::WebSocketConnectionConfig {
+            requests: vec![],
+            response_headers: vec![],
+            accept_delay: None,
+            close_after_requests: false,
+        };
+        2
+    ])
+    .await;
+    let (mut client, metadata) = websocket_prewarm_client(server.uri());
+    let previous = AuthManager::from_auth_for_testing(CodexAuth::from_api_key("previous"));
+    let current = AuthManager::from_auth_for_testing(CodexAuth::from_api_key("current"));
+    let provider = client.state.provider.info().clone();
+    Arc::get_mut(&mut client.state).unwrap().provider =
+        create_model_provider(provider, Some(current.clone()));
+    let mut session = client.new_session();
+    for (owner, expected) in [
+        (previous.auth_owner(), None),
+        (current.auth_owner(), Some("token")),
+    ] {
+        session.websocket_session.auth_owner = Some(previous.auth_owner());
+        session.turn_state = super::ResponsesTurnState::new(Some(owner), Some("token".into()));
+        assert!(
+            session
+                .preconnect_websocket(
+                    &test_model_info(),
+                    /*service_tier*/ None,
+                    &test_session_telemetry(),
+                    &metadata,
+                )
+                .await?
+        );
+        assert_eq!(
+            session.turn_state_with_auth_owner(),
+            (expected.map(str::to_owned), Some(current.auth_owner()))
+        );
+    }
+    assert_eq!(server.handshakes().len(), 2);
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn websocket_late_warmup_size_error_cannot_restart_cooldown() {
+    let (client, _) = websocket_prewarm_client("https://example.invalid");
+    let telemetry = test_session_telemetry();
+    let mut warmup = client.new_session();
+    assert!(
+        client
+            .new_session()
+            .try_switch_fallback_transport(&telemetry, &CodexErr::Timeout)
+    );
+    tokio::time::advance(Duration::from_mins(5)).await;
+    client.retry_websocket_at_request_start();
+
+    let late_error = CodexErr::new(CodexErrorDetails::WebsocketMessageTooLarge);
+    assert!(!warmup.try_switch_fallback_transport(&telemetry, &late_error));
+    assert!(client.responses_websocket_enabled());
+}
+
+#[tokio::test]
+async fn websocket_late_preconnect_cannot_repopulate_cache_after_recovery() -> anyhow::Result<()> {
+    use core_test_support::responses;
+
+    core_test_support::skip_if_no_network!(Ok(()));
+    let (release, gate) = tokio::sync::oneshot::channel();
+    let server = responses::start_websocket_server_with_handshake_gate(
+        vec![responses::WebSocketConnectionConfig {
+            requests: vec![],
+            response_headers: vec![],
+            accept_delay: None,
+            close_after_requests: false,
+        }],
+        Some((/*connection_index*/ 0, gate)),
+    )
+    .await;
+    let (client, metadata) = websocket_prewarm_client(server.uri());
+    let mut startup = client.new_session();
+    let model = test_model_info();
+    let telemetry = test_session_telemetry();
+    let (connected, ()) = tokio::join!(
+        startup.preconnect_websocket(&model, /*service_tier*/ None, &telemetry, &metadata),
+        async {
+            assert!(
+                server
+                    .wait_for_handshakes(/*expected*/ 1, Duration::from_secs(10))
+                    .await
+            );
+            assert!(
+                client
+                    .new_session()
+                    .try_switch_fallback_transport(&telemetry, &CodexErr::Timeout)
+            );
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_mins(5)).await;
+            tokio::time::resume();
+            client.retry_websocket_at_request_start();
+            assert!(client.responses_websocket_enabled());
+            release.send(()).expect("release startup handshake");
+        }
+    );
+    assert!(!connected?);
+    drop(startup);
+    assert!(client.new_session().websocket_session.connection.is_none());
+    server.shutdown().await;
+    Ok(())
+}
+
+#[test_case::test_case(false; "delayed_preconnect")]
+#[test_case::test_case(true; "delayed_tool_discovery")]
+#[tokio::test]
+async fn websocket_delayed_startup_cannot_claim_recovery(preconnected: bool) -> anyhow::Result<()> {
+    use core_test_support::responses;
+
+    core_test_support::skip_if_no_network!(Ok(()));
+    // A warmup on either socket would exceed the advertised size limit.
+    let socket = responses::WebSocketConnectionConfig {
+        requests: vec![],
+        response_headers: vec![("x-codex-websocket-max-message-bytes".into(), "1".into())],
+        accept_delay: None,
+        close_after_requests: false,
+    };
+    let server = responses::start_websocket_server_with_headers(vec![socket; 2]).await;
+    let (client, metadata) = websocket_prewarm_client(server.uri());
+    let mut startup = client.new_session();
+    let model = test_model_info();
+    let telemetry = test_session_telemetry();
+    if preconnected {
+        startup
+            .preconnect_websocket(&model, /*service_tier*/ None, &telemetry, &metadata)
+            .await?;
+    }
+
+    // Compaction falls back and a later request opens recovery while startup is still preparing.
+    assert!(
+        client
+            .new_session()
+            .try_switch_fallback_transport(&telemetry, &CodexErr::Timeout)
+    );
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_mins(5)).await;
+    tokio::time::resume();
+    client.retry_websocket_at_request_start();
+    if !preconnected {
+        startup
+            .preconnect_websocket(&model, /*service_tier*/ None, &telemetry, &metadata)
+            .await?;
+    }
+    startup
+        .prewarm_websocket(
+            &Arc::new(Prompt::default()),
+            &model,
+            &telemetry,
+            /*effort*/ None,
+            codex_protocol::config_types::ReasoningSummary::None,
+            /*service_tier*/ None,
+            &metadata,
+        )
+        .await?;
+    assert!(
+        client.responses_websocket_enabled(),
+        "stale startup restarted fallback"
+    );
+    assert_eq!(server.handshakes().len(), usize::from(preconnected));
+    drop(startup);
+
+    // A new startup after recovery can still preconnect.
+    client
+        .new_session()
+        .preconnect_websocket(&model, /*service_tier*/ None, &telemetry, &metadata)
+        .await?;
+    assert_eq!(server.handshakes().len(), usize::from(preconnected) + 1);
+    server.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn websocket_warmup_invalidated_during_header_setup_skips_upgrade() -> anyhow::Result<()> {
+    core_test_support::skip_if_no_network!(Ok(()));
+    #[derive(Debug)]
+    struct HoldAttestation(tokio::sync::Barrier);
+
+    impl AttestationProvider for HoldAttestation {
+        fn header_for_request(&self, _: AttestationContext) -> GenerateAttestationFuture<'_> {
+            Box::pin(async {
+                self.0.wait().await;
+                self.0.wait().await;
+                None
+            })
+        }
+    }
+
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(426))
+        .expect(0)
+        .mount(&server)
+        .await;
+    let (mut client, metadata) = websocket_prewarm_client(&server.uri());
+    let gate = Arc::new(HoldAttestation(tokio::sync::Barrier::new(2)));
+    let state = Arc::get_mut(&mut client.state).unwrap();
+    state.include_attestation = true;
+    state.attestation_provider = Some(gate.clone());
+    let mut startup = client.new_session();
+    let prompt = Arc::new(Prompt::default());
+    let model = test_model_info();
+    let telemetry = test_session_telemetry();
+    let (result, ()) = tokio::join!(
+        startup.prewarm_websocket(
+            &prompt,
+            &model,
+            &telemetry,
+            /*effort*/ None,
+            codex_protocol::config_types::ReasoningSummary::None,
+            /*service_tier*/ None,
+            &metadata,
+        ),
+        async {
+            gate.0.wait().await;
+            assert!(
+                client
+                    .new_session()
+                    .try_switch_fallback_transport(&telemetry, &CodexErr::Timeout)
+            );
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_mins(5)).await;
+            tokio::time::resume();
+            client.retry_websocket_at_request_start();
+            gate.0.wait().await;
+        }
+    );
+    result?;
+    assert!(client.responses_websocket_enabled());
+    Ok(())
+}
+
+#[test_case::test_case(http::StatusCode::UPGRADE_REQUIRED; "in_flight_upgrade_rejection_is_permanent")]
+#[test_case::test_case(http::StatusCode::UNAUTHORIZED; "stale_auth_retry_skips_upgrade")]
+#[tokio::test]
+async fn websocket_preconnect_during_concurrent_fallback(
+    status: http::StatusCode,
+) -> anyhow::Result<()> {
+    core_test_support::skip_if_no_network!(Ok(()));
+    let server = MockServer::start().await;
+    let (mut client, metadata) = websocket_prewarm_client(&server.uri());
+    let recoveries = Arc::new(AtomicUsize::new(0));
+    let state = Arc::get_mut(&mut client.state).unwrap();
+    state.provider = Arc::new(TestRecoveryProvider {
+        inner: Arc::clone(&state.provider),
+        should_fail: false,
+        attempts: Arc::clone(&recoveries),
+    });
+    let concurrent = client.clone();
+    Mock::given(method("GET"))
+        .and(path("/v1/responses"))
+        .respond_with(move |_: &wiremock::Request| {
+            // Compaction exhausts its retries while the startup handshake is in flight.
+            assert!(
+                concurrent
+                    .new_session()
+                    .try_switch_fallback_transport(&test_session_telemetry(), &CodexErr::Timeout)
+            );
+            ResponseTemplate::new(status.as_u16())
+        })
+        .up_to_n_times(1)
+        .expect(1)
+        .mount(&server)
+        .await;
+    // A second handshake after auth recovery would make temporary fallback permanent.
+    Mock::given(method("GET"))
+        .and(path("/v1/responses"))
+        .respond_with(ResponseTemplate::new(426))
+        .expect(0)
+        .mount(&server)
+        .await;
+    client
+        .new_session()
+        .preconnect_websocket(
+            &test_model_info(),
+            /*service_tier*/ None,
+            &test_session_telemetry(),
+            &metadata,
+        )
+        .await?;
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_mins(10)).await;
+    client.retry_websocket_at_request_start();
+    assert_eq!(recoveries.load(Ordering::Relaxed), 0);
+    assert_eq!(
+        client.responses_websocket_enabled(),
+        status == http::StatusCode::UNAUTHORIZED
+    );
+    Ok(())
+}
+
+#[test_case::test_case(false; "generation_picks_up_status")]
+#[test_case::test_case(true; "prewarm_keeps_initial_snapshot")]
+#[tokio::test]
+async fn websocket_git_status_published_during_handshake(warmup: bool) -> anyhow::Result<()> {
+    use crate::responses_metadata::TurnMetadataWorkspace;
+    use core_test_support::responses;
+    use tokio::sync::watch;
+
+    core_test_support::skip_if_no_network!(Ok(()));
+
+    // Attestation runs after the handshake headers have been built. Finish the
+    // turn's Git scan here so the frame can pick it up without racing a timer.
+    #[derive(Debug)]
+    struct FinishGitScan(Mutex<Option<watch::Sender<BTreeMap<String, TurnMetadataWorkspace>>>>);
+
+    impl AttestationProvider for FinishGitScan {
+        fn header_for_request(&self, _: AttestationContext) -> GenerateAttestationFuture<'_> {
+            Box::pin(async {
+                let updates = self.0.lock().unwrap().take().unwrap();
+                updates.send_modify(|workspaces| {
+                    workspaces.get_mut("/repo").unwrap().has_changes = Some(false);
+                });
+                None
+            })
+        }
+    }
+
+    let server = responses::start_websocket_server(vec![vec![vec![
+        responses::ev_response_created("resp-1"),
+        responses::ev_completed("resp-1"),
+    ]]])
+    .await;
+    let mut client = test_model_client(SessionSource::Cli);
+    let mut metadata = test_responses_metadata_for_client(
+        &client,
+        Some("turn-1"),
+        format!("{}:0", client.state.thread_id),
+        /*parent_thread_id*/ None,
+        TestCodexResponsesRequestKind::Turn,
+    );
+    metadata.workspaces.insert(
+        "/repo".into(),
+        TurnMetadataWorkspace {
+            latest_git_commit_hash: Some("abc123".into()),
+            associated_remote_urls: Some(BTreeMap::from([(
+                "origin".into(),
+                codex_git_utils::SanitizedGitUrl::try_from("https://example.invalid/repo").unwrap(),
+            )])),
+            has_changes: None,
+        },
+    );
+    let (updates, receiver) = watch::channel(metadata.workspaces.clone());
+    metadata.workspace_updates = Some(receiver);
+    let mut expected = metadata.turn_metadata_value().unwrap();
+    let state = Arc::get_mut(&mut client.state).unwrap();
+    let mut provider =
+        create_oss_provider_with_base_url(&format!("{}/v1", server.uri()), WireApi::Responses);
+    provider.supports_websockets = true;
+    state.provider = create_model_provider(provider, /*auth_manager*/ None);
+    state.include_attestation = true;
+    state.attestation_provider = Some(Arc::new(FinishGitScan(Mutex::new(Some(updates)))));
+
+    let mut session = client.new_session();
+    let prompt = Arc::new(Prompt::default());
+    let model = test_model_info();
+    let telemetry = test_session_telemetry();
+    let summary = codex_protocol::config_types::ReasoningSummary::None;
+    if warmup {
+        session
+            .prewarm_websocket(
+                &prompt, &model, &telemetry, /*effort*/ None, summary,
+                /*service_tier*/ None, &metadata,
+            )
+            .await?;
+    } else {
+        let mut stream = session
+            .stream(
+                &prompt,
+                &model,
+                &telemetry,
+                /*effort*/ None,
+                summary,
+                /*service_tier*/ None,
+                &metadata,
+                &InferenceTraceContext::disabled(),
+            )
+            .await?;
+        while let Some(event) = stream.next().await {
+            event?;
+        }
+    }
+    let header = server
+        .single_handshake()
+        .header(X_CODEX_TURN_METADATA_HEADER)
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&header)?,
+        expected
+    );
+    if !warmup {
+        expected["workspaces"]["/repo"]["has_changes"] = json!(false);
+    }
+    let body = server.single_connection()[0].body_json();
+    let frame = body["client_metadata"][X_CODEX_TURN_METADATA_HEADER]
+        .as_str()
+        .unwrap();
+    assert_eq!(serde_json::from_str::<serde_json::Value>(frame)?, expected);
+    server.shutdown().await;
+    Ok(())
+}
+
+#[test]
+fn build_ws_client_metadata_sends_client_session_to_supported_responses_routes()
+-> anyhow::Result<()> {
+    use crate::responses_metadata::CLIENT_SESSION_VIRTUAL_HEADER;
+    use crate::responses_metadata::CodexResponsesRequestKind;
+
+    let client = test_model_client(SessionSource::Exec);
+    let mut metadata = test_responses_metadata_for_client(
+        &client,
+        Some("turn-123"),
+        "window-1".to_string(),
+        /*parent_thread_id*/ None,
+        TestCodexResponsesRequestKind::Turn,
+    );
+    let pair = r#" {"client_session_start_ts": 1760000000000, "client_session_id": "C0FAC621-ea30-4527-9E43-97AAD54E\u0042BB0"} "#;
+    metadata.client_session = Some(pair.to_string());
+    let request = client.build_responses_request(
+        &Prompt::default(),
+        &test_model_info(),
+        /*effort*/ None,
+        codex_protocol::config_types::ReasoningSummary::None,
+        /*service_tier*/ None,
+        &metadata,
+        /*include_internal*/ true,
+    )?;
+
+    for (base_url, expect_pair) in [
+        (CHATGPT_CODEX_BASE_URL, true),
+        ("https://api.openai.com/v1", true),
+        ("wss://api.openai.com/v1", true),
+        ("ws://api.openai.com/v1", false),
+        ("wss://api.openai.com:8443/v1", false),
+        ("wss://user@api.openai.com/v1", false),
+        ("wss://provider.example/v1", false),
+    ] {
+        let ws_metadata = client.build_ws_client_metadata(
+            &metadata,
+            /*include_internal*/ true,
+            /*use_responses_lite*/ false,
+            super::allows_tls_websocket_session_attribution(base_url),
+        );
+        let frame =
+            codex_api::ResponsesWsRequest::ResponseCreate(codex_api::ResponseCreateWsRequest {
+                client_metadata: Some(ws_metadata),
+                ..codex_api::ResponseCreateWsRequest::from(&request)
+            });
+        let frame = serde_json::to_value(frame)?;
+        assert_eq!(
+            frame["client_metadata"][CLIENT_SESSION_VIRTUAL_HEADER].as_str(),
+            expect_pair.then_some(pair),
+            "{base_url}"
+        );
+    }
+
+    metadata.request_kind = Some(CodexResponsesRequestKind::Prewarm);
+    let prewarm = client.build_ws_client_metadata(
+        &metadata, /*include_internal*/ true, /*use_responses_lite*/ false,
+        /*session_attribution_route_allowed*/ true,
+    );
+    assert!(!prewarm.contains_key(CLIENT_SESSION_VIRTUAL_HEADER));
+    Ok(())
+}
+
 #[test]
 fn build_ws_client_metadata_includes_window_lineage_and_turn_metadata() {
     let parent_thread_id = ThreadId::new();
@@ -1624,6 +2269,7 @@ fn build_ws_client_metadata_includes_window_lineage_and_turn_metadata() {
         &responses_metadata,
         /*include_internal*/ true,
         /*use_responses_lite*/ false,
+        /*session_attribution_route_allowed*/ true,
     );
     let parent_thread_id = parent_thread_id.to_string();
     let turn_metadata: serde_json::Value = serde_json::from_str(
@@ -1838,11 +2484,13 @@ async fn response_stream_records_last_model_feedback_ids() {
     let api_stream = futures::stream::iter([
         Ok(ResponseEvent::Created { response_id: None }),
         Ok(ResponseEvent::Completed {
+            interrupted: false,
             response_id: "resp-123".to_string(),
             token_usage: None,
             usage_metadata: None,
             reasoning_removals: None,
             end_turn: Some(true),
+            engine_timing: None,
         }),
     ]);
     let mut stream = super::map_response_events(
@@ -2182,7 +2830,7 @@ fn model_client_with_counting_attestation(
         codex_model_provider::create_model_provider(provider, auth_manager),
         AgentIdentityAuthPolicy::JwtOnly,
         ThreadId::new(),
-        uuid_v7_item_id_generator_for_test(),
+        thread_context_ids(),
         SessionSource::Exec,
         "test_originator".to_string(),
         /*model_verbosity*/ None,
@@ -2427,7 +3075,6 @@ async fn realtime_call_preserves_captured_account_binding(change: RealtimeCreden
                 event_parser: codex_api::RealtimeEventParser::V1,
                 session_mode: codex_api::RealtimeSessionMode::Conversational,
                 output_modality: codex_protocol::protocol::RealtimeOutputModality::Audio,
-                voice: Some(codex_protocol::protocol::RealtimeVoice::Cove),
             },
             http::HeaderMap::new(),
             Some(api_provider),
@@ -2543,6 +3190,9 @@ async fn realtime_auth_uses_request_scope_on_reconnect(mode: RuntimeAuthMode, ga
     );
     let mut info = ModelProviderInfo::create_openai_provider(/*base_url*/ None);
     if gateway {
+        info.name = "Test Gateway".to_owned();
+        info.base_url = Some("https://api.openai.com/v1".into());
+        info.usage_url = Some("https://api.openai.com/v1/usage/me".into());
         info.gateway_oauth = Some(codex_model_provider_info::GatewayOAuthConfig::OAuth(
             codex_model_provider_info::GatewayOAuthSettings {
                 authorization_url: format!("{}/authorize", registration.uri()),
@@ -2553,6 +3203,7 @@ async fn realtime_auth_uses_request_scope_on_reconnect(mode: RuntimeAuthMode, ga
                 scopes: vec![],
                 redirect_port: None,
                 credentials_store: Default::default(),
+                openai_delivery: None,
                 delivery: codex_model_provider_info::GatewayOAuthDelivery::Header {
                     name: "x-gateway-auth".into(),
                     scheme: "Bearer".into(),
@@ -2600,6 +3251,7 @@ async fn realtime_auth_uses_request_scope_on_reconnect(mode: RuntimeAuthMode, ga
     )]);
     let setup = model_client
         .realtime_client_setup(
+            model_client.state.provider.info(),
             &context,
             model_client.http_client_factory.clone(),
             Some("wss://api.openai.com/v1"),
@@ -2611,6 +3263,7 @@ async fn realtime_auth_uses_request_scope_on_reconnect(mode: RuntimeAuthMode, ga
     assert_eq!(setup.runtime_id.as_deref(), Some(runtime_id.as_str()));
     let sideband = model_client
         .realtime_client_setup(
+            model_client.state.provider.info(),
             &context,
             setup.http_client_factory.clone(),
             Some("wss://api.openai.com/v1"),
@@ -2760,7 +3413,6 @@ async fn realtime_custom_call_keeps_selected_key_for_openai_sideband(mode: Runti
                 event_parser: codex_api::RealtimeEventParser::V1,
                 session_mode: codex_api::RealtimeSessionMode::Conversational,
                 output_modality: codex_protocol::protocol::RealtimeOutputModality::Audio,
-                voice: Some(codex_protocol::protocol::RealtimeVoice::Cove),
             },
             http::HeaderMap::new(),
             Some(call_provider),
@@ -2884,16 +3536,19 @@ async fn intercepted_output_reaches_trace_and_websocket_bookkeeping() -> anyhow:
         .await?;
     tx_event
         .send(Ok(ResponseEvent::Completed {
+            interrupted: false,
             response_id: "response".into(),
             token_usage: None,
             usage_metadata: None,
             reasoning_removals: None,
             end_turn: None,
+            engine_timing: None,
         }))
         .await?;
     drop(tx_event);
     let (last_response_tx, last_response_rx) = tokio::sync::oneshot::channel();
     let mut stream = super::OpenedModelResponse {
+        wait_for_output: false,
         stream: codex_api::ResponseStream {
             routing_affinity: None,
             rx_event,
@@ -2905,6 +3560,7 @@ async fn intercepted_output_reaches_trace_and_websocket_bookkeeping() -> anyhow:
         client: Arc::clone(&test_model_client(SessionSource::Cli).state),
         interceptors: vec![Box::new(ReplaceOutput)],
         continuation: Some(last_response_tx),
+        http_completed: None,
     }
     .into_raw_stream()?;
     let mut delivered = Vec::new();
@@ -2932,7 +3588,6 @@ async fn intercepted_output_reaches_trace_and_websocket_bookkeeping() -> anyhow:
 async fn inference_tools_changes_follow_full_specs_across_turns() {
     let client = test_model_client(SessionSource::Cli);
     let telemetry = test_session_telemetry();
-    let model_info = test_model_info();
     let alpha = ResponsesApiTool {
         name: "alpha".into(),
         description: "Original".into(),
@@ -2964,7 +3619,7 @@ async fn inference_tools_changes_follow_full_specs_across_turns() {
     .enumerate()
     {
         if index == 4 {
-            session.try_switch_fallback_transport(&telemetry, &model_info);
+            session.try_switch_fallback_transport(&telemetry, &CodexErr::Timeout);
             drop(session);
             session = client.new_session();
         }

@@ -11,7 +11,7 @@ const LEGACY_SAFETY_ACCESS_BLOCK_PREFIX: &str =
 const BIO_POLICY_SAFETY_ACCESS_BLOCK_PREFIX: &str =
     "This content was flagged for possible biological risk.";
 
-pub(super) fn is_bio_policy_error(message: &str) -> bool {
+pub(crate) fn is_bio_policy_error(message: &str) -> bool {
     is_safety_access_block_message(message)
         || serde_json::from_str::<serde_json::Value>(message).is_ok_and(|response| {
             response["error"]["code"].as_str() == Some("bio_policy")
@@ -38,11 +38,22 @@ impl ChatWidget {
         }
     }
 
+    /// Shutdown can arrive without a final turn event. Keep the last visible
+    /// transcript while stopping the running indicator and sleep inhibition.
+    pub(crate) fn finish_closed_turn(&mut self) {
+        self.turn_lifecycle.finish();
+        self.turn_lifecycle.admitted_turn_id = None;
+        self.update_task_running_state();
+        self.request_redraw();
+    }
+
     /// Synchronize the bottom-pane "task running" indicator with the current lifecycles.
     ///
     /// The bottom pane only has one running flag, but this module treats it as a derived state of
     /// both the agent turn lifecycle and MCP startup lifecycle.
     pub(super) fn update_task_running_state(&mut self) {
+        self.bottom_pane
+            .set_persistent_turn(self.turn_lifecycle.is_persistent_turn());
         self.bottom_pane.set_task_running(
             self.turn_lifecycle.is_running_or_admitted()
                 || self.review.is_review_mode
@@ -86,10 +97,15 @@ impl ChatWidget {
     // Raw reasoning uses the same flow as summarized reasoning
 
     pub(super) fn on_task_started(&mut self) {
+        self.retire_year_recap();
         self.status_state.program_status_after_turn =
             crate::terminal_program_status::ProgramStatus::Idle;
         self.bottom_pane.dismiss_composer_sparkle();
         self.clear_context_compaction();
+        if !self.input_queue.user_turn_pending_start {
+            self.turn_lifecycle.persistent_turn =
+                self.accepted_reasoning_effort() == Some(ReasoningEffortConfig::Persistent);
+        }
         self.input_queue.user_turn_pending_start = false;
         self.reset_safety_buffering_for_turn_start();
         self.turn_lifecycle.start(Instant::now());
@@ -152,23 +168,17 @@ impl ChatWidget {
         });
         // For desktop notifications: prefer the notification payload, fall back to
         // the item-level copy source if present, otherwise send an empty string.
+        let committed = self.transcript.committed_turn_response.take();
         let notification_response = sanitized_last_agent_message
             .as_ref()
             .filter(|message| !message.is_empty())
             .cloned()
-            .or_else(|| {
-                if self.transcript.saw_copy_source_this_turn {
-                    self.transcript.last_agent_markdown.clone()
-                } else {
-                    None
-                }
-            })
+            .or_else(|| committed.map(|(_, text)| text))
             .unwrap_or_default();
-        self.transcript.saw_copy_source_this_turn = false;
         // If a stream is currently active, finalize it.
         self.flush_answer_and_plan_streams();
         self.flush_interrupt_activity();
-        self.finish_dynamic_activity();
+        self.finish_pending_tools();
         self.flush_unified_exec_wait_streak();
         self.flush_completed_tool_activity();
         if !from_replay {
@@ -207,10 +217,7 @@ impl ChatWidget {
         };
         self.clear_safety_buffering();
         self.update_task_running_state();
-        self.running_commands.clear();
-        self.suppressed_exec_calls.clear();
-        self.last_unified_wait = None;
-        self.unified_exec_wait_streak = None;
+        self.clear_turn_command_state();
         if !from_replay {
             let body = Notification::agent_turn_preview(&notification_response);
             self.set_ambient_pet_notification(crate::pets::PetNotificationKind::Review, body);
@@ -230,24 +237,38 @@ impl ChatWidget {
         }
         if !from_replay {
             // Emit a notification only when the live agent is waiting for the user.
-            let follow_up_started = self.maybe_send_next_queued_input();
-            let active_goal_continuing = self
-                .current_goal_status
-                .as_ref()
-                .is_some_and(GoalStatusState::is_active);
-            if !follow_up_started
-                && !active_goal_continuing
-                && !self
-                    .turn_lifecycle
-                    .last_turn_id
-                    .as_deref()
-                    .is_some_and(|turn_id| self.should_hide_realtime_delegation(turn_id))
+            if !self.maybe_send_next_queued_input()
+                && self.can_notify_turn_complete(self.last_turn_id())
             {
                 self.notify(Notification::AgentTurnComplete {
                     response: notification_response,
                 });
             }
             self.maybe_show_pending_rate_limit_prompt();
+        }
+    }
+
+    fn can_notify_turn_complete(&self, turn_id: Option<&str>) -> bool {
+        !self
+            .current_goal_status
+            .as_ref()
+            .is_some_and(GoalStatusState::is_active)
+            && !turn_id.is_some_and(|id| self.should_hide_realtime_delegation(id))
+    }
+
+    pub(crate) fn finish_cloud_handoff(
+        &mut self,
+        active_turn: Option<&str>,
+        latest_turn: Option<&str>,
+    ) {
+        let intercepted = self.intercepted_cloud_completion.take();
+        if active_turn.is_none()
+            && !self.maybe_send_next_queued_input()
+            && let Some((id, Some(response))) = intercepted
+            && latest_turn == Some(id.as_str())
+            && self.can_notify_turn_complete(latest_turn)
+        {
+            self.notify(Notification::AgentTurnComplete { response });
         }
     }
 
@@ -324,6 +345,7 @@ impl ChatWidget {
 
     pub(crate) fn has_unsent_input(&self) -> bool {
         !self.composer_is_empty()
+            || self.has_undispatched_input()
             || self.pending_image_submission.is_some()
             || self.has_queued_follow_up_messages()
     }
@@ -349,7 +371,7 @@ impl ChatWidget {
     pub(super) fn finalize_turn(&mut self) {
         self.flush_answer_and_plan_streams();
         self.flush_interrupt_activity();
-        self.finish_dynamic_activity();
+        self.finish_pending_tools();
         if self.status_state.reasoning_resume_turn_id.is_some() {
             self.on_agent_reasoning_final();
         }
@@ -379,10 +401,7 @@ impl ChatWidget {
             crate::terminal_program_status::ProgramStatus::Error
         };
         self.update_task_running_state();
-        self.running_commands.clear();
-        self.suppressed_exec_calls.clear();
-        self.last_unified_wait = None;
-        self.unified_exec_wait_streak = None;
+        self.clear_turn_command_state();
         self.adaptive_chunking.reset();
         self.stream_controller = None;
         self.plan_stream_controller = None;
@@ -393,6 +412,15 @@ impl ChatWidget {
         self.request_status_line_git_summary_refresh();
         self.refresh_thread_usage_after_turn();
         self.maybe_show_pending_rate_limit_prompt();
+    }
+
+    fn clear_turn_command_state(&mut self) {
+        self.transcript.missing_command_result |= !self.app_event_tx.view_focused()
+            && self.running_commands.values().any(|cmd| cmd.ends_with_turn);
+        self.running_commands.clear();
+        self.suppressed_exec_calls.clear();
+        self.last_unified_wait = None;
+        self.unified_exec_wait_streak = None;
     }
 
     pub(super) fn on_server_overloaded_error(&mut self, message: String) {
@@ -432,41 +460,79 @@ impl ChatWidget {
         true
     }
 
-    pub(super) fn cyber_policy_notice(&self) -> crate::daybreak::Notice {
-        let can_enable_daybreak =
-            self.daybreak_account_eligible() && !self.side_conversation_active();
+    pub(crate) fn cyber_policy_notice(&self) -> crate::daybreak::Notice {
+        if !self.daybreak_account_eligible() || self.side_conversation_active() {
+            return crate::daybreak::Notice::Apply;
+        }
+        let can_switch_model = !self.model_catalog.provider_may_have_changed()
+            && !self.restrict_model_picker_to_luna_reserve();
+        let model = self.selected_model();
         crate::daybreak::notice_for_setting(
-            &self.model_catalog.models,
-            self.current_model(),
-            self.daybreak_enabled && can_enable_daybreak,
-            can_enable_daybreak,
+            self.model_catalog.models(),
+            &model,
+            self.daybreak_enabled_for_model(&model),
+            can_switch_model,
         )
+    }
+
+    pub(super) fn daybreak_refusal_action(
+        &self,
+        notice: &crate::daybreak::Notice,
+    ) -> Option<SelectionItem> {
+        use crate::daybreak::Notice;
+        let thread_id = self.thread_id?;
+        let (name, action): (String, SelectionAction) = match notice {
+            Notice::Disabled => (
+                "Enable Daybreak".into(),
+                Box::new(move |tx| {
+                    tx.send(AppEvent::PersistDaybreakSelection {
+                        thread_id,
+                        enabled: true,
+                    })
+                }),
+            ),
+            Notice::SwitchModel(model) => {
+                let name = self.model_catalog.display_name(model);
+                let model = model.clone();
+                (
+                    format!("Switch to {name} and enable Daybreak"),
+                    Box::new(move |tx| {
+                        tx.send(AppEvent::SwitchToDaybreakModel {
+                            thread_id,
+                            model: model.clone(),
+                        })
+                    }),
+                )
+            }
+            Notice::Apply | Notice::Astra | Notice::Enabled => return None,
+        };
+        Some(SelectionItem {
+            name,
+            actions: vec![action],
+            dismiss_on_select: true,
+            ..Default::default()
+        })
     }
 
     pub(super) fn on_cyber_policy_error(&mut self) {
         let notice = self.cyber_policy_notice();
+        let action = self.daybreak_refusal_action(&notice);
+        let title = if matches!(notice, crate::daybreak::Notice::SwitchModel(_)) {
+            safety_recourse::SWITCH_MODEL_TITLE
+        } else {
+            "Turn on Daybreak for your next request?"
+        };
         self.input_queue.submit_pending_steers_after_interrupt = false;
         self.finalize_turn();
         self.add_to_history(history_cell::new_cyber_policy_error_event(notice));
-        if notice == crate::daybreak::Notice::Disabled
-            && !self.thread_usage.replaying_turn_completion
+        if !self.thread_usage.replaying_turn_completion
             && !self.blocks_direct_input
-            && let Some(thread_id) = self.thread_id
+            && let Some(action) = action
         {
             self.bottom_pane.show_selection_view(SelectionViewParams {
-                title: Some("Turn on Daybreak for your next request?".into()),
+                title: Some(title.into()),
                 items: vec![
-                    SelectionItem {
-                        name: "Enable Daybreak".into(),
-                        actions: vec![Box::new(move |tx| {
-                            tx.send(AppEvent::PersistDaybreakSelection {
-                                thread_id,
-                                enabled: true,
-                            })
-                        })],
-                        dismiss_on_select: true,
-                        ..Default::default()
-                    },
+                    action,
                     SelectionItem {
                         name: "Not now".into(),
                         dismiss_on_select: true,
@@ -583,7 +649,7 @@ impl ChatWidget {
         if let Some(drafts) = question_drafts
             && !self.has_misalignment_policy_violation()
         {
-            self.bottom_pane.append_question_drafts(&drafts);
+            self.restore_question_drafts(&drafts);
             self.refresh_pending_input_preview();
             self.request_redraw();
         }

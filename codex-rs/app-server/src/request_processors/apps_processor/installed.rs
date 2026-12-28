@@ -70,7 +70,8 @@ impl AppsRequestProcessor {
             let cache_key = connector_runtime_context_key(auth.as_ref());
             let previous_snapshot = mcp_manager
                 .codex_apps_tools_cache()
-                .current_snapshot(config.codex_home.to_path_buf(), cache_key.clone());
+                .load_snapshot(config.codex_home.to_path_buf(), cache_key.clone())
+                .await;
             let mut model_visible_tool_names = None;
             let tools = if force_refresh && runtime_enabled {
                 let refresh_result = async {
@@ -105,7 +106,9 @@ impl AppsRequestProcessor {
                     let runtime = McpRuntime::new(McpRuntimeInput {
                         network_policy_metadata: None,
                         runtime_auth: mcp_manager.runtime_auth_for_config(&config),
-                        startup_policy: McpStartupPolicy::Eager,
+                        // A background reconnect could publish a new snapshot after this
+                        // request has already observed a failed refresh.
+                        startup_policy: McpStartupPolicy::EagerWithoutAppsReconnect,
                         config: Arc::clone(&mcp_config),
                         plugins_available: false,
                         ready_selected_capability_roots: Vec::new(),
@@ -134,7 +137,8 @@ impl AppsRequestProcessor {
                     {
                         mcp_manager
                             .codex_apps_tools_cache()
-                            .current_snapshot(config.codex_home.to_path_buf(), cache_key.clone())
+                            .load_snapshot(config.codex_home.to_path_buf(), cache_key.clone())
+                            .await
                             .ok_or_else(|| {
                                 anyhow::anyhow!(
                                     "hosted connector refresh completed without publishing a snapshot"

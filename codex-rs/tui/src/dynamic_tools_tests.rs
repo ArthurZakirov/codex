@@ -111,7 +111,7 @@ async fn test_server(
         .to_string();
     server
         .resume_thread(
-            &crate::local_settings::LocalSettings::from(&config),
+            &crate::test_support::client_settings(&config),
             config,
             ThreadId::from_string(&target)?,
             ResumeModelSettings::RestoreFromThread,
@@ -130,6 +130,7 @@ async fn call_tool(
     execute(
         server.request_handle(),
         DynamicToolCallParams {
+            supported_result_format: None,
             thread_id: source.to_string(),
             turn_id: "persisted-turn".to_string(),
             call_id: "call-1".to_string(),
@@ -307,7 +308,8 @@ stream_max_retries = 0
                         return Ok::<_, color_eyre::eyre::Report>(());
                     }
                 }
-                codex_app_server_client::AppServerEvent::ThreadStreamReconnected(_)
+                codex_app_server_client::AppServerEvent::CloudInventoryChanged(_)
+                | codex_app_server_client::AppServerEvent::ThreadStreamReconnected(_)
                 | codex_app_server_client::AppServerEvent::ThreadStreamDisconnected(_) => {}
                 codex_app_server_client::AppServerEvent::Lagged { .. }
                 | codex_app_server_client::AppServerEvent::Disconnected { .. } => {
@@ -331,17 +333,26 @@ stream_max_retries = 0
 
 #[test]
 fn delegated_prompts_match_desktop_xml_contract() {
-    let output = FunctionCallOutputBody::Text(delegated_prompt("thread-1", "Check status"));
-    for namespace in ["codex_tui", "codex_app"] {
+    for (namespace, kind, expected) in [
+        ("codex_tui", Some(FunctionCallOutputKind::Delegation), true),
+        ("codex_app", None, true),
+        ("codex_app", Some(FunctionCallOutputKind::ToolResult), false),
+        ("codex_app", Some(FunctionCallOutputKind::Automation), false),
+        ("untrusted", Some(FunctionCallOutputKind::Delegation), false),
+    ] {
+        let item = ThreadItemPayload::FunctionCallOutput {
+            id: "delivery".into(),
+            name: "send_message_to_thread".into(),
+            namespace: Some(namespace.into()),
+            output: FunctionCallOutputBody::Text(delegated_prompt("thread-1", "Check status")),
+            kind,
+            is_steer: false,
+        };
         assert_eq!(
-            parse_delegated_tool_output("send_message_to_thread", Some(namespace), &output),
-            Some(("thread-1".to_string(), "Check status".to_string()))
+            parse_delegated_tool_output(&item),
+            expected.then(|| ("thread-1".to_string(), "Check status".to_string()))
         );
     }
-    assert_eq!(
-        parse_delegated_tool_output("send_message_to_thread", Some("untrusted"), &output),
-        None
-    );
     assert_eq!(
         delegated_prompt("thread-1", "Check <main> & report > status"),
         "<codex_delegation>\n  <source_thread_id>thread-1</source_thread_id>\n  <input>Check &lt;main&gt; &amp; report &gt; status</input>\n</codex_delegation>"
@@ -381,7 +392,23 @@ fn activity_metadata_is_retained_without_including_outputs() -> color_eyre::Resu
                 "revisedPrompt": "a cat", "result": "image bytes"},
             {"type": "enteredReviewMode", "id": "review-1", "review": "review changes"},
             {"type": "functionCallOutput", "id": "delegation-1", "name": "send_message_to_thread",
-                "namespace": "codex_tui", "output": delegated_prompt("source-2", "Follow <up> & report")}
+                "namespace": "codex_tui", "output": delegated_prompt("source-2", "Follow <up> & report")},
+            {"type": "functionCallOutput", "id": "prompt-1", "name": "assign", "namespace": "tasks",
+                "kind": "delegation", "isSteer": true, "output": "Check the build"},
+            {"type": "functionCallOutput", "id": "receipt-1", "name": "assign", "namespace": "tasks",
+                "kind": "toolResult", "output": "Delivery confirmed"},
+            {"type": "functionCallOutput", "id": "automation-1", "name": "send_message_to_thread",
+                "namespace": "codex_tui", "kind": "automation",
+                "output": delegated_prompt("source-3", "Scheduled work")},
+            {"type": "functionCallOutput", "id": "compact", "name": "assign", "namespace": "tasks",
+                "kind": "delegation", "output": concat!(
+                    "<codex_delegation><source_thread_id>source-4</source_thread_id>",
+                    "<source_orbit_id>orbit</source_orbit_id>",
+                    "<input>Check &lt;main&gt; &amp; report</input></codex_delegation>"
+                )},
+            {"type": "functionCallOutput", "id": "handoff", "name": "handoff_thread",
+                "namespace": "codex_app", "kind": "delegation",
+                "output": delegated_prompt("source-5", "Continue <review>")}
         ]
     }))?;
 
@@ -416,7 +443,16 @@ fn activity_metadata_is_retained_without_including_outputs() -> color_eyre::Resu
             {"type": "functionCallOutput", "id": "delegation-1", "name": "send_message_to_thread",
                 "namespace": "codex_tui", "codexDelegation": {
                     "sourceThreadId": "source-2", "input": "Follow <up> & report"
-                }}
+                }},
+            {"type": "functionCallOutput", "id": "prompt-1", "name": "assign", "namespace": "tasks",
+                "prompt": "Check the build"},
+            {"type": "functionCallOutput", "id": "receipt-1", "name": "assign", "namespace": "tasks"},
+            {"type": "functionCallOutput", "id": "automation-1", "name": "send_message_to_thread",
+                "namespace": "codex_tui"},
+            {"type": "functionCallOutput", "id": "compact", "name": "assign", "namespace": "tasks",
+                "prompt": "Check <main> & report"},
+            {"type": "functionCallOutput", "id": "handoff", "name": "handoff_thread",
+                "namespace": "codex_app", "prompt": "Continue <review>"}
         ])
     );
 
@@ -436,6 +472,10 @@ fn activity_metadata_is_retained_without_including_outputs() -> color_eyre::Resu
     assert_eq!(
         full["items"][8]["result"],
         json!({"text": "image bytes", "truncated": false})
+    );
+    assert_eq!(
+        full["items"][13]["output"],
+        json!({"text": delegated_prompt("source-3", "Scheduled work"), "truncated": false})
     );
 
     let no_outputs = turn_summary(
@@ -497,6 +537,11 @@ async fn task_management_tools_use_existing_app_server_operations() -> color_eyr
     let (codex_home, server, source, target) = test_server(json!({}), /*older_messages*/ 0).await?;
 
     let listed = response_json(call_tool(&server, &source, "list_threads", json!({})).await);
+    assert_eq!(listed["schemaVersion"], 5);
+    assert_eq!(
+        listed["navigationHint"],
+        "Link to a returned thread in Markdown as [title](codex://threads/<id>); clicking opens it in the TUI."
+    );
     assert!(
         listed["threads"]
             .as_array()
@@ -626,6 +671,7 @@ async fn task_management_tools_use_existing_app_server_operations() -> color_eyr
     );
     let mut listed_archived = Vec::new();
     loop {
+        assert_eq!(archived_threads["navigationHint"], listed["navigationHint"]);
         listed_archived.extend(
             archived_threads["threads"]
                 .as_array()
@@ -809,7 +855,8 @@ async fn task_creation_and_followup_start_background_turns() -> color_eyre::Resu
 
     let inherited_sandbox = codex_app_server_protocol::SandboxPolicy::WorkspaceWrite {
         writable_roots: vec![
-            codex_utils_absolute_path::AbsolutePathBuf::from_absolute_path(codex_home.path())?,
+            codex_utils_absolute_path::AbsolutePathBuf::from_absolute_path(codex_home.path())?
+                .into(),
         ],
         network_access: true,
         exclude_tmpdir_env_var: true,

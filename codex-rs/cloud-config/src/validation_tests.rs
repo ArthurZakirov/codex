@@ -4,6 +4,17 @@ use pretty_assertions::assert_eq;
 use tempfile::tempdir;
 
 #[test]
+fn bundle_validation_defers_workload_grant_schema_checks() {
+    let home = tempdir().unwrap();
+    let base = AbsolutePathBuf::from_absolute_path(home.path()).unwrap();
+    let bundle = codex_config::test_support::CloudConfigBundleFixture::enterprise_requirement(
+        "workload_grants = 42",
+    )
+    .into_bundle();
+    validate_bundle(&bundle, &base).unwrap();
+}
+
+#[test]
 fn cloud_validation_checks_network_spellings_per_fragment() {
     let home = tempdir().expect("tempdir");
     let base_dir = AbsolutePathBuf::from_absolute_path(home.path()).expect("absolute path");
@@ -14,20 +25,14 @@ fn cloud_validation_checks_network_spellings_per_fragment() {
         let conflicting = format!("[{alias}]\nenabled = true");
         for (contents, expected) in [
             (vec![format!("{nested}\n{top_level}")], Ok(())),
-            (
-                vec![nested.to_owned(), conflicting.clone()],
-                Err(CloudConfigBundleLoadErrorCode::InvalidBundle),
-            ),
-            (
-                vec![conflicting.clone(), nested.to_owned()],
-                Err(CloudConfigBundleLoadErrorCode::InvalidBundle),
-            ),
+            (vec![nested.to_owned(), conflicting.clone()], Ok(())),
+            (vec![conflicting.clone(), nested.to_owned()], Ok(())),
             (
                 vec![
                     "[permissions.network]\ndenied_domains = ['shared.test']".to_string(),
                     format!("[{alias}]\nallowed_domains = ['shared.test']"),
                 ],
-                Err(CloudConfigBundleLoadErrorCode::InvalidBundle),
+                Ok(()),
             ),
             (
                 vec![format!(

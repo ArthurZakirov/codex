@@ -74,7 +74,7 @@ pub(super) struct Search {
     editor: TextArea,
     folded_query: String,
     saved_position: Position,
-    saved_snapshot: Option<ViewSnapshot>,
+    pub(super) saved_snapshot: Option<ViewSnapshot>,
     saved_detailed: bool,
     current: Option<Match>,
     saved_select: Option<SavedSelectSearch>,
@@ -119,6 +119,7 @@ impl TranscriptView {
         }
         if let (Some(mode), Some(selection)) = (&mut self.select_mode, &mut self.selection) {
             let cursor = mode.cursor(selection);
+            mode.yank = None;
             mode.search_origin = Some(SelectSearchOrigin {
                 mark: mode.mark,
                 preferred_column: mode.preferred_column,
@@ -163,6 +164,9 @@ impl TranscriptView {
         self.disclosure.focused = None;
         self.search.saved_position = saved_position;
         self.search.saved_snapshot = saved_snapshot;
+        if let (Some(saved), Some(_)) = (&mut self.search.saved_snapshot, &self.aligned_cells) {
+            saved.aligned_y = Some(self.rows_area.y);
+        }
         self.search.saved_detailed = saved_detailed;
         self.search.progress = Progress::Restart;
     }
@@ -308,6 +312,7 @@ impl TranscriptView {
         self.search.live = None;
         self.search.live_key = None;
         self.position = position;
+        self.clamp_after_layout |= snapshot.as_ref().is_some_and(|s| s.aligned_y.is_some());
         self.held_reading = snapshot;
         self.rewrap_snapshot(self.area.width);
     }
@@ -333,7 +338,7 @@ impl TranscriptView {
         mode.table_caret = origin.table_caret;
         mode.preferred_column = origin.preferred_column;
         selection.set_keyboard_range(origin.start, origin.end);
-        if self.table_mark().is_some() {
+        if self.table_mark().is_some() || self.marked_block().is_some() {
             self.sync_select_range(cells);
         }
     }
@@ -467,6 +472,74 @@ impl TranscriptView {
         }
     }
 
+    /// Thumbnails and receipts replace cells without changing the searchable body.
+    /// Move a hit and its ongoing scan together, preserving their body offsets.
+    pub(crate) fn refresh_dot_find(
+        &mut self,
+        old: &[Arc<dyn HistoryCell>],
+        new: &[Arc<dyn HistoryCell>],
+    ) {
+        use crate::dot::irc::DotMessageCell;
+        if !self.search.is_active() || self.snapshot().is_some() {
+            return;
+        }
+        if old.len() != new.len() {
+            return self.restart_search();
+        }
+        for (a, b) in old.iter().zip(new) {
+            if Arc::ptr_eq(a, b) {
+                continue;
+            }
+            let (Some(left), Some(right)) = (
+                DotMessageCell::from_cell(a.as_ref()),
+                DotMessageCell::from_cell(b.as_ref()),
+            ) else {
+                return self.restart_search();
+            };
+            if left.message.id != right.message.id
+                || left.message.content.text != right.message.content.text
+            {
+                return self.restart_search();
+            }
+            let previous = EntryKey::cell(a);
+            let next = EntryKey::cell(b);
+            if let Progress::Scanning(cursor) = &mut self.search.progress
+                && cursor.anchor.key == previous
+            {
+                cursor.anchor.key = next;
+                self.search.scanning_layout = None;
+            }
+            if self.search.page_start == Some(previous) {
+                self.search.page_start = Some(next);
+            }
+            let Some(hit) = self
+                .search
+                .current
+                .as_mut()
+                .filter(|hit| hit.anchor.key == previous)
+            else {
+                continue;
+            };
+            let Some(mut layout) = TextLayout::from_dot_source(
+                b,
+                hit.layout.width,
+                hit.layout
+                    .dot_frame
+                    .as_ref()
+                    .and_then(|frame| frame.protocol),
+                self.cache.cell_size(),
+            )
+            .filter(|layout| layout.text() == hit.layout.text()) else {
+                return self.restart_search();
+            };
+            if hit.layout.separated {
+                layout = layout.with_leading_separator();
+            }
+            hit.anchor.key = next;
+            hit.layout = Arc::new(layout);
+        }
+    }
+
     /// Drop an in-progress scan of a live revision when the visible source changes. A match
     /// already being read has its own snapshot and remains valid until navigation leaves it.
     pub(super) fn invalidate_live_search(&mut self) {
@@ -499,6 +572,7 @@ impl TranscriptView {
         if width == self.area.width {
             return;
         }
+        self.live_separated = None;
         self.rewrap_snapshot(width);
         if let Some(found) = &mut self.search.current {
             found.layout = Arc::new(found.layout.rewrap(width));
@@ -541,6 +615,7 @@ impl TranscriptView {
             self.position = self.search.saved_position;
             if self.search.editor.is_empty() {
                 self.held_reading = self.search.saved_snapshot.clone();
+                self.clamp_after_layout |= self.snapshot().is_some_and(|s| s.aligned_y.is_some());
                 self.rewrap_snapshot(self.area.width);
                 return false;
             }
@@ -596,7 +671,10 @@ impl TranscriptView {
         cells: &[Arc<dyn HistoryCell>],
         inserted: Range<usize>,
     ) {
+        // Ordinary insertions and pager updates do not extend the pre-Find revision.
+        let saved = self.search.saved_snapshot.take();
         self.history_page_loaded(cells, inserted, /*inserted_images*/ None);
+        self.search.saved_snapshot = saved;
     }
 
     pub(crate) fn history_page_loaded(
@@ -635,6 +713,7 @@ impl TranscriptView {
         if inserted.is_empty() {
             return;
         }
+        self.clamp_after_layout |= self.aligned_cells.is_some();
         let index = inserted.end - 1;
         let cursor = Cursor {
             anchor: Anchor {
@@ -681,7 +760,7 @@ impl TranscriptView {
             if visible.key == found.anchor.key {
                 let area = Rect::new(
                     self.area.x,
-                    self.area.y + y as u16,
+                    self.rows_area.y + y as u16,
                     self.area.width,
                     /*height*/ 1,
                 );

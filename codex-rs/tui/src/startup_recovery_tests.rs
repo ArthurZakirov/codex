@@ -1,4 +1,4 @@
-//! Verify unsent startup text survives edits, buffered pastes, and handoff.
+//! Verify unsent text and pending startup hints survive until their separate handoffs.
 
 use super::*;
 use codex_protocol::user_input::ByteRange;
@@ -11,7 +11,7 @@ fn snapshot(text: &str) -> ComposerDraftSnapshot {
     ComposerDraftSnapshot {
         vim_normal_mode: false,
         text: text.to_string(),
-        shell_mode: None,
+        command_prefix: None,
         cursor: text.len(),
         text_elements: Vec::new(),
         local_images: Vec::new(),
@@ -22,6 +22,18 @@ fn snapshot(text: &str) -> ComposerDraftSnapshot {
         last_composer_activity_at: None,
         sparkle_draft: Default::default(),
     }
+}
+
+#[tokio::test]
+async fn draft_cleanup_preserves_the_hint_until_chat_or_stderr_takes_it() {
+    scope(async {
+        remember_migration_hint("migration".into());
+        remember(snapshot("unsent"));
+        clear();
+        assert_eq!(take_migration_hint().as_deref(), Some("migration"));
+        assert_eq!(take_migration_hint(), None);
+    })
+    .await;
 }
 
 #[tokio::test]
@@ -70,7 +82,10 @@ async fn recovery_after_handoff_preserves_pending_vim_replace_key() {
         insta::assert_snapshot!(take_unsent_text().unwrap(), @"Xbcd");
         assert_eq!(chat.composer_text_with_pending(), "abcd");
         tokio::time::advance(std::time::Duration::from_millis(100)).await;
-        assert!(chat.handle_paste_burst_tick(crate::tui::FrameRequester::test_dummy()));
+        assert!(
+            !chat.handle_paste_burst_tick(crate::tui::FrameRequester::test_dummy()),
+            "the draw that commits the replacement key should render it"
+        );
         assert_eq!(chat.composer_text_with_pending(), "Xbcd");
     })
     .await;

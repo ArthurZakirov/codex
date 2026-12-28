@@ -22,19 +22,16 @@ use crate::session::turn_context::TurnContext;
 use crate::tools::context::ToolEnvironments;
 use crate::tools::context::ToolInvocation;
 use crate::tools::context::ToolPayload;
+use crate::tools::is_goal_tool;
 use crate::tools::lifecycle::extension_tool_call_source;
 use crate::tools::registry::CoreToolRuntime;
 use crate::tools::registry::ToolExecutor;
 use crate::turn_metadata::ExecutionMetadata;
 
-pub(crate) struct ExtensionToolAdapter(
-    Arc<dyn for<'call> codex_tools::ToolExecutor<ExtensionToolCall<'call>>>,
-);
+pub(crate) struct ExtensionToolAdapter(Arc<dyn ToolExecutor>);
 
 impl ExtensionToolAdapter {
-    pub(crate) fn new(
-        executor: Arc<dyn for<'call> codex_tools::ToolExecutor<ExtensionToolCall<'call>>>,
-    ) -> Self {
+    pub(crate) fn new(executor: Arc<dyn ToolExecutor>) -> Self {
         Self(executor)
     }
 }
@@ -60,26 +57,16 @@ impl ToolExecutor<ToolInvocation> for ExtensionToolAdapter {
         self.0.search_info()
     }
 
-    fn handle<'a>(&'a self, invocation: ToolInvocation) -> codex_tools::ToolExecutorFuture<'a>
-    where
-        ToolInvocation: 'a,
-    {
+    fn handle(&self, invocation: ToolInvocation) -> codex_tools::ToolExecutorFuture<'_> {
         Box::pin(async move {
             let step = &invocation.step_context;
-            let _native_search = if invocation.tool_name.namespace.as_deref() == Some("web")
-                && invocation.tool_name.name == "run"
-            {
-                crate::model_search::SearchOwner::reserve_native_fallback(
-                    &step.extension_data,
-                    &invocation.session.services.thread_extension_data,
-                )
-                .map_err(|err| codex_tools::FunctionCallError::RespondToModel(err.to_string()))?
-            } else {
-                None
-            };
+            let default = step.environments.resolve_env(/*target*/ None).ok();
             let selected: Vec<_> = match &invocation.environments {
                 ToolEnvironments::Arguments(environments) => {
                     environments.iter().map(|(_, env)| env.as_ref()).collect()
+                }
+                ToolEnvironments::All if self.0.uses_only_default_environment() => {
+                    default.into_iter().collect()
                 }
                 _ => step.environments.turn_environments().collect(),
             };
@@ -90,11 +77,13 @@ impl ToolExecutor<ToolInvocation> for ExtensionToolAdapter {
             let environments = accessors
                 .iter()
                 .map(|(environment, fs)| {
-                    ToolEnvironment::new(
+                    let mut target = ToolEnvironment::new(
                         environment.selection.environment_id.clone(),
                         environment.cwd().clone(),
                         fs,
-                    )
+                    );
+                    target.is_default = default.is_some();
+                    target
                 })
                 .collect();
             self.0
@@ -119,13 +108,7 @@ impl CoreToolRuntime for ExtensionToolAdapter {
                 let env = invocation
                     .step_context
                     .environments
-                    .turn_environments()
-                    .find(|env| env.selection.environment_id == id)
-                    .ok_or_else(|| {
-                        codex_tools::FunctionCallError::RespondToModel(format!(
-                            "unknown or unavailable environment ID: {id}"
-                        ))
-                    })?;
+                    .resolve_env(id.as_deref())?;
                 Ok((field, Arc::new(env.clone())))
             })
             .collect::<Result<_, _>>()
@@ -134,12 +117,6 @@ impl CoreToolRuntime for ExtensionToolAdapter {
 
     fn is_builtin_control_tool(&self) -> bool {
         let tool_name = self.0.tool_name();
-        if tool_name.is_default_namespace() {
-            return matches!(
-                tool_name.name.as_str(),
-                "get_goal" | "create_goal" | "update_goal"
-            );
-        }
         matches!(
             (tool_name.namespace.as_deref(), tool_name.name.as_str()),
             (
@@ -153,7 +130,25 @@ impl CoreToolRuntime for ExtensionToolAdapter {
                 Some("history"),
                 "list_windows" | "list_items" | "read_item" | "search_contents"
             )
-        )
+        ) || is_goal_tool(&tool_name)
+    }
+
+    fn with_updated_hook_input(
+        &self,
+        invocation: &ToolInvocation,
+        updated_input: serde_json::Value,
+    ) -> Result<ToolPayload, codex_tools::FunctionCallError> {
+        let payload =
+            crate::tools::registry::with_updated_function_input(invocation, updated_input)?;
+        // A hook can't add targets after Core has already selected the filesystems.
+        if matches!(invocation.environments, ToolEnvironments::All)
+            && !self.0.environment_arguments(&payload)?.is_empty()
+        {
+            return Err(codex_tools::FunctionCallError::RespondToModel(
+                "hook input rewrite cannot add environment selectors".into(),
+            ));
+        }
+        Ok(payload)
     }
 
     fn matches_kind(&self, payload: &ToolPayload) -> bool {
@@ -242,6 +237,7 @@ async fn to_extension_call<'a>(
     });
     let settings = &invocation.step_context.settings;
     let codex_turn_metadata = invocation
+        .step_context
         .turn
         .turn_metadata_state
         .current_meta_value_for_extension_request(ExecutionMetadata::from_settings(
@@ -249,8 +245,8 @@ async fn to_extension_call<'a>(
         ))
         .and_then(|metadata| to_ascii_json_string(&metadata).ok());
     ExtensionToolCall {
-        turn_id: invocation.turn.sub_id.clone(),
-        call_id: invocation.call_id.clone(),
+        turn_id: invocation.step_context.turn.sub_id.clone(),
+        call_id: invocation.call_id.to_string(),
         tool_name: invocation.tool_name.clone(),
         model: settings.model_info.slug.clone(),
         codex_turn_metadata,
@@ -259,10 +255,10 @@ async fn to_extension_call<'a>(
         conversation_history,
         turn_item_emitter: Arc::new(CoreTurnItemEmitter {
             session: Arc::downgrade(&invocation.session),
-            turn: Arc::downgrade(&invocation.turn),
+            turn: Arc::downgrade(&invocation.step_context.turn),
         }),
         attachment_store: Arc::clone(&invocation.session.services.image_store),
-        ephemeral: invocation.turn.config.ephemeral,
+        ephemeral: invocation.step_context.turn.config.ephemeral,
         environments,
         payload: invocation.payload.clone(),
     }
@@ -307,9 +303,7 @@ mod tests {
 
     struct StubExtensionExecutor;
 
-    impl<'call> codex_extension_api::ToolExecutor<codex_tools::ToolCall<'call>>
-        for StubExtensionExecutor
-    {
+    impl codex_extension_api::ToolExecutor for StubExtensionExecutor {
         fn tool_name(&self) -> codex_tools::ToolName {
             codex_tools::ToolName::plain("extension_echo")
         }
@@ -335,11 +329,8 @@ mod tests {
 
         fn handle<'a>(
             &'a self,
-            _call: codex_tools::ToolCall<'call>,
-        ) -> codex_tools::ToolExecutorFuture<'a>
-        where
-            'call: 'a,
-        {
+            _call: codex_tools::ToolCall<'a>,
+        ) -> codex_tools::ToolExecutorFuture<'a> {
             Box::pin(async {
                 Ok(
                     Box::new(codex_tools::JsonToolOutput::new(json!({ "ok": true })))
@@ -354,9 +345,7 @@ mod tests {
         captured_sandbox_cwds: Arc<Mutex<Vec<PathUri>>>,
     }
 
-    impl<'call> codex_extension_api::ToolExecutor<codex_tools::ToolCall<'call>>
-        for CapturingExtensionExecutor
-    {
+    impl codex_extension_api::ToolExecutor for CapturingExtensionExecutor {
         fn tool_name(&self) -> codex_tools::ToolName {
             codex_tools::ToolName::plain("extension_echo")
         }
@@ -374,11 +363,8 @@ mod tests {
 
         fn handle<'a>(
             &'a self,
-            call: codex_tools::ToolCall<'call>,
-        ) -> codex_tools::ToolExecutorFuture<'a>
-        where
-            'call: 'a,
-        {
+            call: codex_tools::ToolCall<'a>,
+        ) -> codex_tools::ToolExecutorFuture<'a> {
             Box::pin(self.handle_call(call))
         }
     }
@@ -432,15 +418,18 @@ mod tests {
     #[tokio::test]
     async fn exposes_generic_hook_payloads() {
         let handler = ExtensionToolAdapter::new(Arc::new(StubExtensionExecutor));
-        let (session, turn) = crate::session::tests::make_session_and_context().await;
+        let (session, turn) =
+            crate::session::tests::make_session_and_context_with_post_tool_use_hook(
+                "^extension_echo$",
+            )
+            .await;
         let turn = Arc::new(turn);
         let invocation = ToolInvocation {
             session: session.into(),
             step_context: StepContext::for_test(Arc::clone(&turn)),
-            turn,
             cancellation_token: tokio_util::sync::CancellationToken::new(),
             tracker: Arc::new(tokio::sync::Mutex::new(TurnDiffTracker::new())),
-            call_id: "call-extension".to_string(),
+            call_id: "call-extension".into(),
             tool_name: codex_tools::ToolName::plain("extension_echo"),
             source: ToolCallSource::Direct,
             native_call: None,
@@ -464,6 +453,7 @@ mod tests {
                 tool_cwd: None,
                 tool_name: HookToolName::new("extension_echo"),
                 tool_use_id: "call-extension".to_string(),
+                parent_tool_use_id: None,
                 tool_input: json!({ "message": "hello" }),
                 tool_response: json!({ "ok": true }),
             })
@@ -533,13 +523,13 @@ mod tests {
         let model_info = Arc::make_mut(&mut settings.model_info);
         model_info.node_repl_disabled = !turn.model_info().node_repl_disabled;
         let node_repl_disabled = model_info.node_repl_disabled;
+        drop(turn);
         let invocation = ToolInvocation {
             session,
             step_context,
-            turn,
             cancellation_token: tokio_util::sync::CancellationToken::new(),
             tracker: Arc::new(tokio::sync::Mutex::new(TurnDiffTracker::new())),
-            call_id: "call-extension".to_string(),
+            call_id: "call-extension".into(),
             tool_name: codex_tools::ToolName::plain("extension_echo"),
             source: ToolCallSource::CodeMode {
                 cell_id: "cell-1".to_string(),
@@ -625,7 +615,7 @@ mod tests {
             status: "in_progress".to_string(),
             revised_prompt: None,
             image: GeneratedImageRef::Inline {
-                result: String::new(),
+                result: Arc::default(),
             },
             transparent_background: None,
             failure: None,
@@ -633,13 +623,14 @@ mod tests {
             input_images: Vec::new(),
             imagegen_request_id: None,
             generation_id: None,
+            image_metadata: Default::default(),
         });
         let expected_completed_item = ExtensionItem::ImageGeneration(ImageGenerationItem {
             id: "call-image".to_string(),
             status: "completed".to_string(),
             revised_prompt: Some("A tiny blue square".to_string()),
             image: GeneratedImageRef::Inline {
-                result: "cG5n".to_string(),
+                result: Arc::from("cG5n"),
             },
             transparent_background: Some(true),
             failure: None,
@@ -647,6 +638,7 @@ mod tests {
             input_images: Vec::new(),
             imagegen_request_id: None,
             generation_id: None,
+            image_metadata: Default::default(),
         });
         codex_tools::TurnItemEmitter::emit_started(
             &emitter,
@@ -667,13 +659,14 @@ mod tests {
                     status: "completed".to_string(),
                     revised_prompt: Some("A tiny blue square".to_string()),
                     image: GeneratedImageRef::Inline {
-                        result: "cG5n".to_string(),
+                        result: Arc::from("cG5n"),
                     },
                     transparent_background: Some(true),
                     failure: None,
                     saved_path: Some(expected_path.clone()),
                     input_images: Vec::new(),
                     generation_id: None,
+                    image_metadata: Default::default(),
                 })],
             },
         )

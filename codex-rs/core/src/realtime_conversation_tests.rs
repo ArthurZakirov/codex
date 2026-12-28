@@ -65,7 +65,6 @@ fn websocket_start_params() -> ConversationStartParams {
         voice_session_id: None,
         transport: None,
         version: Some(RealtimeConversationVersion::V1),
-        voice: None,
     }
 }
 
@@ -134,6 +133,18 @@ async fn prepared_realtime_routing_follows_selected_api_key_and_explicit_overrid
             expected_fedramp_header
         );
     }
+}
+
+#[tokio::test]
+async fn explicit_isolation_rejects_realtime_startup_context() {
+    let (mut session, _) = crate::session::tests::make_session_and_context().await;
+    session.isolation = codex_extension_api::SessionIsolation::Explicit;
+    let mut params = websocket_start_params();
+    params.include_startup_context = true;
+    let Err(error) = prepare_realtime_start(&Arc::new(session), params).await else {
+        panic!("realtime should be unavailable with explicit isolation");
+    };
+    assert!(error.to_string().contains("explicit isolation"));
 }
 
 #[test_case(false; "saved_login")]
@@ -286,6 +297,7 @@ async fn natural_close_finishes_before_successor_and_ignores_old_identity() {
         &old_identity,
         "A".to_owned(),
         RealtimeConversationEnd::TransportClosed,
+        /*reconnectable_session*/ false,
     );
     tokio::pin!(close);
     assert!(futures::poll!(&mut close).is_pending());
@@ -319,6 +331,7 @@ async fn natural_close_finishes_before_successor_and_ignores_old_identity() {
             &old_identity,
             "A".to_owned(),
             RealtimeConversationEnd::TransportClosed,
+            /*reconnectable_session*/ false,
         )
         .await;
     let observed = std::iter::from_fn(|| events.try_recv().ok())

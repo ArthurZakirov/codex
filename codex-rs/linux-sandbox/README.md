@@ -9,7 +9,7 @@ This crate is responsible for producing:
 
 The helper uses bubblewrap for filesystem and namespace isolation, and seccomp
 for syscall filtering. `src/seccomp.rs` installs `PR_SET_NO_NEW_PRIVS` and the
-seccomp filters; it also retains the legacy Landlock filesystem implementation.
+seccomp filters.
 `src/linux_run_main.rs` coordinates these stages through `LinuxSandboxCommand`.
 End-to-end coverage lives in `tests/suite/sandbox.rs` and the other suite modules.
 
@@ -87,6 +87,8 @@ commands that would enter the bubblewrap path.
   Unix sockets. Disable `features.use_legacy_landlock` when upgrading.
 - Bubblewrap preserves nested read-only and denied filesystem rules from
   `PermissionProfile`.
+- Managed proxy routes require bubblewrap's network namespace, including when
+  `features.use_legacy_landlock` is set.
 - When bubblewrap is active, the helper applies `PR_SET_NO_NEW_PRIVS` and a
   seccomp filter in-process after establishing the filesystem view. Restricted
   network policies block network syscalls; filesystem-restricted policies with

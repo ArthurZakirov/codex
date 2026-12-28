@@ -24,6 +24,7 @@ use codex_protocol::request_user_input::RequestUserInputAnswer;
 use codex_protocol::request_user_input::RequestUserInputResponse;
 use codex_protocol::user_input::UserInput;
 use codex_protocol_test_support::ContentItemTestExt;
+use core_test_support::AnswerPrompt;
 use core_test_support::responses;
 use core_test_support::skip_if_no_network;
 use core_test_support::skip_if_sandbox;
@@ -38,6 +39,7 @@ use pretty_assertions::assert_eq;
 use serde_json::Value;
 use serde_json::json;
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::Duration;
 use test_case::test_case;
 use tokio::sync::oneshot;
@@ -247,9 +249,9 @@ async fn guardian_revalidates_owning_session_before_allow(
         })
         .await;
         test.codex
-            .submit(Op::UserInputAnswer {
-                id: request.turn_id,
-                response: RequestUserInputResponse {
+            .answer_question(
+                &request,
+                RequestUserInputResponse {
                     answers: HashMap::from([(
                         "execute".to_owned(),
                         RequestUserInputAnswer {
@@ -257,7 +259,7 @@ async fn guardian_revalidates_owning_session_before_allow(
                         },
                     )]),
                 },
-            })
+            )
             .await?;
     }
     wait_for_event(&test.codex, |event| {
@@ -378,7 +380,7 @@ async fn guardian_authorization_revision_survives_compaction_not_user_input() ->
     test.codex
         .start_or_steer_turn(TurnInputRequest::user_input(vec![UserInput::Image {
             image: ImageReference::Inline {
-                image_url: "data:image/png;base64,not-an-image".to_owned(),
+                image_url: Arc::from("data:image/png;base64,not-an-image"),
             },
             detail: None,
         }]))
