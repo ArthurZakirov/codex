@@ -16,7 +16,7 @@ enum State {
     Initializing,
     Ready,
     Stopped(&'static str),
-    StaleLogin(ThreadId),
+    StaleLogin,
 }
 
 pub(super) struct SessionLock {
@@ -49,7 +49,7 @@ impl SessionLock {
                     if error.to_string()
                         == "current login session is not the active console session"
                     {
-                        State::StaleLogin(thread_id)
+                        State::StaleLogin
                     } else {
                         State::Stopped(
                             "Voice is off because the screen lock state is unavailable. Unlock your computer and retry Voice. If this persists, resume this chat in a fresh terminal.",
@@ -99,9 +99,7 @@ impl ChatWidget {
             return;
         };
         let message = match *observer.state.borrow() {
-            State::StaleLogin(thread) => format!(
-                "Voice is off. This terminal cannot verify the active Mac login. Open a fresh terminal tab and run: codex voice resume {thread}"
-            ),
+            State::StaleLogin => "Voice is off because the Mac login changed. Save your draft and exit this chat. In a new terminal tab, run codex-voice resume and select this chat by title.".to_owned(),
             State::Stopped(message) => message.to_owned(),
             _ => return,
         };
