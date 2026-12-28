@@ -875,9 +875,12 @@ async fn unavailable_lock_monitor_never_starts_the_microphone() {
     let (mut chat, _, mut events, _ops) = make_chatwidget_manual_with_sender().await;
     let thread_id = activate_voice(&mut chat);
     chat.park_voice();
-    let observer = SessionLock::observe(thread_id, chat.app_event_tx.clone(), async {
-        anyhow::bail!("current login session is not the active console session")
-    });
+    let observer = SessionLock::observe(
+        thread_id,
+        chat.app_event_tx.clone(),
+        async { anyhow::bail!("current login session is not the active console session") },
+        std::future::pending(),
+    );
     let (opened, microphone) = tokio::sync::oneshot::channel();
     let abort = observer.start_media(move |_| {
         let _ = opened.send(());
