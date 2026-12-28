@@ -638,11 +638,11 @@ async fn unavailable_lock_monitor_never_starts_the_microphone() {
     assert!(abort.is_aborted());
     chat.realtime_conversation.session_lock = Some(observer);
     chat.stop_if_session_locked();
-    let command = format!("codex voice resume {thread_id}");
     assert!(
         std::iter::from_fn(|| events.try_recv().ok()).any(|event| matches!(
             event, AppEvent::BackgroundVoiceError { thread_id: owner, message }
-            if owner == thread_id && message.contains(&command)
+            if owner == thread_id && message.contains("codex-voice resume and select this chat by title")
+                && !message.contains(&thread_id.to_string())
         ))
     );
 }
