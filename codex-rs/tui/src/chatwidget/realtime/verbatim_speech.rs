@@ -381,7 +381,19 @@ fn previous_nonblank_line<'a>(markdown: &'a str, cursor: &mut usize) -> Option<(
 /// In particular, body code examples, paths and branch names still speak.
 fn trailing_checkout_footer_start(markdown: &str) -> Option<usize> {
     let mut cursor = markdown.len();
-    let (_, branch_line) = previous_nonblank_line(markdown, &mut cursor)?;
+    let (link_start, branch_line) = previous_nonblank_line(markdown, &mut cursor)?;
+    let link = branch_line.strip_prefix("- ").unwrap_or(branch_line);
+    if let Some((branch, path)) = link
+        .strip_prefix('[')
+        .and_then(|line| line.strip_suffix(">)"))
+        .and_then(|line| line.split_once("](<"))
+        && !branch.is_empty()
+        && !branch.contains(char::is_whitespace)
+        && path.starts_with('/')
+        && path.contains(".worktrees/")
+    {
+        return Some(link_start);
+    }
     let branch = ["**Branch:**", "**Branch**:", "**Zweig:**", "**Zweig**:"]
         .into_iter()
         .find_map(|label| branch_line.strip_prefix(label))?
@@ -799,7 +811,23 @@ impl ChatWidget {
         item_id: &str,
         markdown: &str,
         from_replay: bool,
+        final_answer: bool,
     ) {
+        if final_answer && !from_replay && enabled() {
+            self.pending_focus_reply = None;
+            if self.voice_focus_background
+                && super::replay_on_focus()
+                && let Some(thread) = self.thread_id()
+            {
+                self.pending_focus_reply = Some((
+                    thread,
+                    turn_id.to_owned(),
+                    item_id.to_owned(),
+                    markdown.to_owned(),
+                ));
+                return;
+            }
+        }
         if !self.voice_focus_allows_playback
             || !should_narrate_visible_agent_message(enabled(), from_replay, markdown)
             || self
@@ -1123,6 +1151,17 @@ mod tests {
             speech,
             "Pydantic v2:\nclass User(BaseModel):\n    age: int = Field(ge=18)\nRequired: age must be present.\nConstraint: age >= 18."
         );
+    }
+
+    #[test]
+    fn compact_checkout_links_are_silent_only_at_the_end() {
+        let link = "[fix/voice](</Users/example/Repos/codex.worktrees/fix-voice>)";
+        assert_eq!(
+            super::spoken_markdown_without_checkout_footers(&format!("Ready\n\n{link}")).trim(),
+            "Ready"
+        );
+        let body = format!("{link}\nMore text");
+        assert_eq!(super::spoken_markdown_without_checkout_footers(&body), body);
     }
 
     #[test]

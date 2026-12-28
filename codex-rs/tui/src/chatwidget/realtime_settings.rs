@@ -21,6 +21,10 @@ impl ChatWidget {
     pub(super) fn realtime_audio_settings(
         &mut self,
     ) -> Option<codex_config::config_toml::RealtimeAudioToml> {
+        #[cfg(target_os = "macos")]
+        if self.realtime_verbatim_speech_enabled() {
+            return Some(Default::default());
+        }
         match self.local_settings.audio.clone() {
             Ok(audio) => Some(audio),
             Err(error) => {
@@ -110,22 +114,28 @@ impl ChatWidget {
     }
 
     pub(crate) fn open_realtime_settings(&mut self) {
+        const SOUND_DEVICES: &str = "Set sound devices";
+        let mut items = vec![
+            SelectionItem {
+                name: SOUND_DEVICES.to_string(),
+                actions: vec![Box::new(|tx| tx.send(AppEvent::OpenRealtimeSoundDevices))],
+                dismiss_on_select: true,
+                ..Default::default()
+            },
+            SelectionItem {
+                name: "Choose a voice".to_string(),
+                actions: vec![Box::new(|tx| tx.send(AppEvent::OpenRealtimeVoices))],
+                dismiss_on_select: true,
+                ..Default::default()
+            },
+        ];
+        #[cfg(target_os = "macos")]
+        if self.realtime_verbatim_speech_enabled() {
+            items.retain(|item| item.name != SOUND_DEVICES);
+        }
         self.bottom_pane.show_selection_view(SelectionViewParams {
             title: Some("Voice settings".to_string()),
-            items: vec![
-                SelectionItem {
-                    name: "Set sound devices".to_string(),
-                    actions: vec![Box::new(|tx| tx.send(AppEvent::OpenRealtimeSoundDevices))],
-                    dismiss_on_select: true,
-                    ..Default::default()
-                },
-                SelectionItem {
-                    name: "Choose a voice".to_string(),
-                    actions: vec![Box::new(|tx| tx.send(AppEvent::OpenRealtimeVoices))],
-                    dismiss_on_select: true,
-                    ..Default::default()
-                },
-            ],
+            items,
             footer_hint: Some(standard_popup_hint_line()),
             ..SelectionViewParams::picker()
         });

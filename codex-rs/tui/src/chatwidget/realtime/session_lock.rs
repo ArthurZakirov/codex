@@ -17,6 +17,7 @@ enum State {
     Ready,
     Stopped(&'static str),
     TakenOver,
+    StaleLogin(ThreadId),
 }
 
 pub(super) struct SessionLock {
@@ -57,14 +58,22 @@ impl SessionLock {
                 },
                 Err(error) => Err(error),
             };
-            let message = match result {
-                Ok(()) => "Voice stopped because your session locked.",
+            let stopped = match result {
+                Ok(()) => State::Stopped("Voice stopped because your session locked."),
                 Err(error) => {
                     tracing::debug!(%error, "session lock observer failed");
-                    "Voice conversation stopped because session lock monitoring failed."
+                    if error.to_string()
+                        == "current login session is not the active console session"
+                    {
+                        State::StaleLogin(thread_id)
+                    } else {
+                        State::Stopped(
+                            "Voice is off because the screen lock state is unavailable. Unlock your computer and retry Voice. If this persists, resume this chat in a fresh terminal.",
+                        )
+                    }
                 }
             };
-            stop(State::Stopped(message));
+            stop(stopped);
         });
         Self { state, task }
     }
@@ -110,6 +119,12 @@ impl ChatWidget {
             State::Stopped(message) => {
                 self.stop_realtime_conversation();
                 self.add_realtime_error(message.into());
+            }
+            State::StaleLogin(thread) => {
+                self.stop_realtime_conversation();
+                self.add_realtime_error(format!(
+                    "Voice is off. This terminal cannot verify the active Mac login. Open a fresh terminal tab and run: codex voice resume {thread}"
+                ));
             }
             State::TakenOver => {
                 self.realtime_conversation.taken_over = true;

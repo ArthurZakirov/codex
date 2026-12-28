@@ -337,6 +337,14 @@ fn voice_config_path() -> Option<std::path::PathBuf> {
 }
 
 #[cfg(target_os = "macos")]
+fn replay_on_focus() -> bool {
+    voice_config_path()
+        .and_then(|path| std::fs::read(path).ok())
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+        .is_some_and(|settings| settings["replay_on_focus"] == true)
+}
+
+#[cfg(target_os = "macos")]
 pub(crate) fn voice_replay_shortcut() -> Option<crate::key_hint::KeyBinding> {
     static SHORTCUT: std::sync::OnceLock<Option<crate::key_hint::KeyBinding>> =
         std::sync::OnceLock::new();
@@ -391,6 +399,7 @@ fn prepare_voice_config(
     for (name, default) in [
         ("paragraph_highlight_color", serde_json::json!("#63A8F8")),
         ("paragraph_highlight_opacity_percent", serde_json::json!(10)),
+        ("replay_on_focus", serde_json::json!(false)),
         ("paragraph_navigation", serde_json::json!(false)),
         ("previous_paragraph_shortcut", serde_json::json!("shift-up")),
         ("next_paragraph_shortcut", serde_json::json!("shift-down")),
@@ -402,7 +411,7 @@ fn prepare_voice_config(
     settings
         .entry("replay_shortcut")
         .or_insert(serde_json::json!("f10"));
-    settings.entry("_help").or_insert_with(|| serde_json::json!({
+    let help = settings.entry("_help").or_insert_with(|| serde_json::json!({
         "focus_mode": {
             "follow_focus": "Keep listening in other apps. Transfer the microphone when another Codex tab gains focus. Requires terminal focus reporting.",
             "lock": "Keep listening in the owning chat until you stop it. Other Codex tabs cannot start voice.",
@@ -412,6 +421,11 @@ fn prepare_voice_config(
         "replay_shortcut": "Single shortcut, for example f10, ctrl-shift-r or super-r (Command+R if passed through by the terminal). Use null to disable. Restart after changing it.",
         "commands": "Type /voice and press Enter for the Voice menu. Press ? for keyboard shortcuts."
     }));
+    if let Some(help) = help.as_object_mut() {
+        help.entry("replay_on_focus").or_insert_with(|| {
+            serde_json::json!("With follow_focus, read the newest final reply completed while away once on return.")
+        });
+    }
     settings
         .entry("speech_rate")
         .or_insert(serde_json::json!(1.8));
@@ -490,9 +504,24 @@ fn opening_config_migrates_focus_without_losing_other_settings() {
     assert_eq!(settings["speech_rate"], 1.4);
     assert_eq!(settings["dictation"]["enabled"], true);
     assert_eq!(settings["focus_mode"], "follow_focus");
+    assert_eq!(settings["replay_on_focus"], false);
+    assert!(settings["_help"]["replay_on_focus"].is_string());
     assert!(settings["_help"]["focus_mode"]["lock"].is_string());
     std::fs::remove_file(home.path().join("voice-focus.json")).unwrap();
     assert!(focus::read(Some(&config), home.path()) == focus::Mode::FollowFocus);
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn existing_voice_help_gains_replay_guidance_without_overwriting_custom_help() {
+    let home = tempfile::tempdir().unwrap();
+    let config = home.path().join("config.json");
+    std::fs::write(&config, r#"{"_help":{"commands":"custom"}}"#).unwrap();
+    prepare_voice_config(&config, home.path()).unwrap();
+    let settings: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&config).unwrap()).unwrap();
+    assert_eq!(settings["_help"]["commands"], "custom");
+    assert!(settings["_help"]["replay_on_focus"].is_string());
 }
 
 fn dictation_settings() -> DictationSettings {
@@ -823,6 +852,16 @@ impl ChatWidget {
     }
 
     #[cfg(target_os = "macos")]
+    fn deliver_focus_reply(&mut self) {
+        if let Some((thread, turn, item, markdown)) = self.pending_focus_reply.take()
+            && self.thread_id() == Some(thread)
+            && replay_on_focus()
+        {
+            self.narrate_visible_agent_message(&turn, &item, &markdown, false, true);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
     fn schedule_voice_focus_start(&mut self) {
         if let Some(thread_id) = self.thread_id() {
             self.voice_focus_start = Some((thread_id, Instant::now() + Duration::from_secs(5)));
@@ -930,6 +969,7 @@ impl ChatWidget {
                             self.voice_focus_start = None;
                             self.voice_handoff_request = None;
                             self.toggle_realtime_conversation_inner();
+                            self.deliver_focus_reply();
                             return;
                         }
                         Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
@@ -947,6 +987,7 @@ impl ChatWidget {
                     },
                     RealtimeConversationPhase::Stopping => {}
                     _ => {
+                        self.deliver_focus_reply();
                         self.voice_focus_start = None;
                         self.voice_handoff_request = None;
                         return;
