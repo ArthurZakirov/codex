@@ -116,7 +116,10 @@ jobs:
           grep -Eq 'test result: ok\. [1-9][0-9]* passed' "$RUNNER_TEMP/voice-lifecycle-tests.log"
       - name: Test local voice playback
         working-directory: codex-rs
-        run: cargo test -p codex-tui --lib verbatim_speech::tests --locked -j 2
+        shell: bash
+        run: |
+          cargo test -p codex-tui --lib verbatim_speech::tests --locked -j 2 -- --test-threads=1 | tee "$RUNNER_TEMP/voice-playback-tests.log"
+          grep -F '::interrupting_one_utterance_keeps_pending_narrations_in_fifo_order ... ok' "$RUNNER_TEMP/voice-playback-tests.log"
 
   repo-checks:
     name: repo-checks
