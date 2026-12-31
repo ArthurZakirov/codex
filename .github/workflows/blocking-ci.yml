@@ -83,7 +83,9 @@ jobs:
   fork-voice-check:
     name: Fork voice macOS validation
     if: ${{ github.repository == 'ArthurZakirov/codex' && github.event_name == 'pull_request' && github.base_ref == 'feat/portable-codex-voice-release' && contains(github.event.pull_request.labels.*.name, 'run-voice-macos-validation') }}
-    runs-on: macos-26
+    # A rerun can use the other standard Apple Silicon image without
+    # starting two builds. Keep both labels on the public free tier.
+    runs-on: ${{ github.run_attempt == '1' && 'macos-15' || 'macos-26' }}
     timeout-minutes: 120
     permissions:
       contents: read
@@ -100,6 +102,10 @@ jobs:
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@d124f86f28ff42855784ff3319f48ac182c248f8 # 1.99.1
+      - name: Verify Apple Silicon and report available disk
+        run: |
+          test "$(uname -m)" = arm64
+          df -h "$RUNNER_TEMP"
       - name: Resolve fork workspace with the package build configuration
         working-directory: codex-rs
         run: cargo metadata --format-version 1 > /dev/null
