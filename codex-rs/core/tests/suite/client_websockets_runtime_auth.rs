@@ -135,6 +135,7 @@ fn gateway_config(server: &MockServer, delivery: GatewayOAuthDelivery) -> Gatewa
         scopes: vec![],
         redirect_port: None,
         credentials_store: Default::default(),
+        openai_delivery: None,
         delivery,
     })
 }
@@ -221,6 +222,7 @@ async fn http_requests_keep_matching_runtime_and_credentials_across_retries_and_
         .respond_with(
             ResponseTemplate::new(200)
                 .insert_header("content-type", "text/event-stream")
+                .insert_header("x-codex-turn-state", "owner-specific")
                 .set_body_string(responses::sse(vec![
                     ev_response_created("resp-1"),
                     ev_completed("resp-1"),
@@ -271,6 +273,7 @@ async fn http_requests_keep_matching_runtime_and_credentials_across_retries_and_
         .filter(|r| r.url.path() == "/v1/responses")
         .collect();
     assert_eq!(attempts.len(), 3);
+    assert!(!attempts[2].headers.contains_key("x-codex-turn-state"));
     let proofs: Vec<_> = attempts
         .iter()
         .zip(["key-a", "key-a", "key-other-user"])
@@ -310,6 +313,109 @@ async fn http_requests_keep_matching_runtime_and_credentials_across_retries_and_
         proofs[0]["runtime_agent_instance"],
         proofs[2]["runtime_agent_instance"]
     );
+}
+
+enum ClientBuildScenario {
+    ExhaustedBeforeBuild,
+    ExhaustedDuringBuild,
+    Cancelled,
+}
+
+#[test_case(ClientBuildScenario::ExhaustedBeforeBuild; "exhausted budget skips construction")]
+#[test_case(ClientBuildScenario::ExhaustedDuringBuild; "budget exhausted during construction prevents dispatch")]
+#[test_case(ClientBuildScenario::Cancelled; "cancelled construction does not block another turn")]
+fn http_turn_during_blocked_client_build(scenario: ClientBuildScenario) {
+    skip_if_no_network!();
+    // Occupy a separate runtime's only blocking thread to hold the first build
+    // without relying on a slow OS proxy lookup or changing process settings.
+    let blocked = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+    let main = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    main.block_on(async {
+        let server = responses::start_mock_server().await;
+        let mock = responses::mount_sse_once(
+            &server,
+            responses::sse(vec![ev_response_created("resp"), ev_completed("resp")]),
+        )
+        .await;
+        let mut provider =
+            ModelProviderInfo::create_openai_provider(Some(format!("{}/v1", server.uri())));
+        provider.supports_websockets = false;
+        let budget = Arc::new(BudgetCache::default());
+        let checks = Arc::new(BudgetChecks::default());
+        let gate = Arc::new(Barrier::new(2));
+        checks.0.lock().unwrap().push_back(Some(gate.clone()));
+        let harness = websocket_harness_with_provider_factory(
+            provider,
+            /*runtime_metrics_enabled*/ false,
+            /*concurrent_reasoning_summaries_enabled*/ false,
+            &[],
+            /*auth*/ None,
+            vec![checks, budget.clone()],
+            codex_model_provider::create_model_provider,
+        )
+        .await;
+        let mut session = harness.client.new_session();
+        let mut first = Box::pin(complete(&mut session, &harness));
+        tokio::select! {
+            result = &mut first => panic!("finished before the first budget check: {result:?}"),
+            _ = gate.wait() => {}
+        }
+
+        let (release, held) = tokio::sync::oneshot::channel::<()>();
+        blocked.spawn_blocking(move || held.blocking_recv());
+        // Finish request setup on the main runtime. Only block work starting
+        // at the budget decision, so unrelated setup cannot stall the test.
+        assert!(first.as_mut().now_or_never().is_none());
+        gate.wait().await;
+        if matches!(scenario, ClientBuildScenario::ExhaustedBeforeBuild) {
+            *budget.exhausted.lock().await = true;
+            let error = {
+                let _entered = blocked.enter();
+                first
+                    .now_or_never()
+                    .expect("exhausted request queued a build")
+                    .unwrap_err()
+            };
+            assert!(matches!(
+                error.details(),
+                CodexErrorDetails::SessionBudgetExceeded
+            ));
+            assert!(mock.requests().is_empty());
+            return;
+        }
+        {
+            // Queue the first build on the occupied pool. The next turn can
+            // still use the main runtime's pool, unless a global permit blocks it.
+            let _entered = blocked.enter();
+            assert!(first.as_mut().now_or_never().is_none());
+        }
+        if matches!(scenario, ClientBuildScenario::Cancelled) {
+            drop(first);
+            let mut second = harness.client.new_session();
+            tokio::time::timeout(Duration::from_secs(10), complete(&mut second, &harness))
+                .await
+                .expect("unrelated turn blocked by the cancelled client build")
+                .unwrap();
+            drop(release);
+            assert_eq!(mock.requests().len(), 1);
+        } else {
+            *budget.exhausted.lock().await = true;
+            drop(release);
+            let error = first.await.unwrap_err();
+            assert!(matches!(
+                error.details(),
+                CodexErrorDetails::SessionBudgetExceeded
+            ));
+            assert!(mock.requests().is_empty());
+        }
+    });
 }
 
 #[test_case(RuntimeAuthMode::DualHeader; "dual_header")]
@@ -377,7 +483,7 @@ async fn http_reprepares_request_when_account_switches_during_budget_check(mode:
 #[test_case(RuntimeAuthMode::DualHeader, true; "dual_header_with_gateway")]
 #[test_case(RuntimeAuthMode::AssertionOnly, true; "assertion_only_with_gateway")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn websocket_reconnects_for_replacement_and_account_switch_within_a_turn(
+async fn websocket_reuses_connection_until_credentials_or_account_change(
     mode: RuntimeAuthMode,
     gateway: bool,
 ) {
@@ -395,12 +501,8 @@ async fn websocket_reconnects_for_replacement_and_account_switch_within_a_turn(
     ];
     let server = start_websocket_server(vec![
         // Leave one unread response on each old connection so the server does not close it.
-        // Runtime admission must happen again even when the peer keeps the socket open.
+        vec![response.clone(); 4],
         vec![response.clone(), response.clone()],
-        vec![response.clone(), response.clone()],
-        vec![response.clone(), response.clone()],
-        // The account switches after this handshake, before its request is sent.
-        vec![response.clone()],
         vec![response],
     ])
     .await;
@@ -433,10 +535,15 @@ async fn websocket_reconnects_for_replacement_and_account_switch_within_a_turn(
     stream_until_complete(&mut session, &harness, &prompt_with_input(input.clone())).await;
     input.push(message_item("second"));
     stream_until_complete(&mut session, &harness, &prompt_with_input(input.clone())).await;
-    assert_eq!(server.handshakes().len(), 2);
+    assert_eq!(server.handshakes().len(), 1);
+    drop(session);
+    let mut session = harness.client.new_session();
+    input.push(message_item("third"));
+    stream_until_complete(&mut session, &harness, &prompt_with_input(input.clone())).await;
+    assert_eq!(server.handshakes().len(), 1);
 
     *credentials.0.write().unwrap() = CodexAuth::from_api_key("key-b");
-    session
+    let connected = session
         .preconnect_websocket(
             &harness.model_info,
             /*service_tier*/ None,
@@ -445,19 +552,20 @@ async fn websocket_reconnects_for_replacement_and_account_switch_within_a_turn(
         )
         .await
         .unwrap();
+    assert!(!connected, "runtime auth defers the handshake");
     assert_eq!(
         server.handshakes().len(),
-        2,
+        1,
         "preconnect must not admit work"
     );
-    input.push(message_item("third"));
-    stream_until_complete(&mut session, &harness, &prompt_with_input(input.clone())).await;
-    assert_eq!(server.handshakes().len(), 3);
-
     input.push(message_item("fourth"));
+    stream_until_complete(&mut session, &harness, &prompt_with_input(input.clone())).await;
+    assert_eq!(server.handshakes().len(), 2);
+
+    input.push(message_item("fifth"));
     let prompt = prompt_with_input(input);
     let gate = Arc::new(Barrier::new(2));
-    // Allow the pre-connect check, then pause after the old account's socket opens.
+    // Allow the pre-connect check, then pause after selecting the old account's socket.
     budget.0.lock().unwrap().extend([None, Some(gate.clone())]);
     let generation = stream_until_complete(&mut session, &harness, &prompt);
     tokio::pin!(generation);
@@ -471,10 +579,10 @@ async fn websocket_reconnects_for_replacement_and_account_switch_within_a_turn(
     assert!(!previous_owner.is_current());
     tokio::join!(generation, gate.wait());
     let handshakes = server.handshakes();
-    assert_eq!(handshakes.len(), 5);
+    assert_eq!(handshakes.len(), 3);
     let runtime_ids: Vec<_> = handshakes
         .iter()
-        .zip(["key-a", "key-a", "key-b", "key-b", "key-other-user"])
+        .zip(["key-a", "key-b", "key-other-user"])
         .map(|(h, credential)| {
             assert_eq!(
                 h.header("cookie").as_deref(),
@@ -494,22 +602,24 @@ async fn websocket_reconnects_for_replacement_and_account_switch_within_a_turn(
                 .clone()
         })
         .collect();
-    assert_eq!(runtime_ids[0], runtime_ids[1]);
+    assert_ne!(runtime_ids[0], runtime_ids[1]);
     assert_ne!(runtime_ids[1], runtime_ids[2]);
-    assert_eq!(runtime_ids[2], runtime_ids[3]);
-    assert_ne!(runtime_ids[3], runtime_ids[4]);
     assert_eq!(
         server
             .connections()
             .iter()
             .map(Vec::len)
             .collect::<Vec<_>>(),
-        vec![1, 1, 1, 0, 1]
+        vec![3, 1, 1]
     );
     for (index, request) in server.connections().iter().flatten().enumerate() {
         let body = request.body_json();
-        assert_eq!(body["previous_response_id"], Value::Null);
-        // Reconnecting with the same actor preserves turn routing.
+        let reused = index == 1 || index == 2;
+        assert_eq!(
+            body["previous_response_id"],
+            if reused { json!("resp-1") } else { Value::Null }
+        );
+        // Turn routing is scoped to the current turn and credential owner.
         let expected_turn_state = if index == 1 {
             json!("runtime-state")
         } else {
@@ -519,7 +629,10 @@ async fn websocket_reconnects_for_replacement_and_account_switch_within_a_turn(
             body["client_metadata"]["x-codex-turn-state"],
             expected_turn_state
         );
-        assert_eq!(body["input"].as_array().unwrap().len(), index + 1);
+        assert_eq!(
+            body["input"].as_array().unwrap().len(),
+            if reused { 1 } else { index + 1 }
+        );
     }
     for request in registration.received_requests().await.unwrap() {
         let body: Value = request.body_json().unwrap();
@@ -722,7 +835,7 @@ async fn model_runtime_auth_strips_credentials_on_cross_origin_redirects(mode: R
 #[test_case(RuntimeAuthMode::DualHeader; "dual_header")]
 #[test_case(RuntimeAuthMode::AssertionOnly; "assertion_only")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn paused_runtime_cannot_continue_on_an_admitted_websocket(mode: RuntimeAuthMode) {
+async fn paused_runtime_is_rejected_after_server_closes_connection(mode: RuntimeAuthMode) {
     use futures::SinkExt;
     use std::sync::atomic::AtomicUsize;
     use std::sync::atomic::Ordering;
@@ -752,12 +865,15 @@ async fn paused_runtime_cannot_continue_on_an_admitted_websocket(mode: RuntimeAu
     let proofs = Arc::new(std::sync::Mutex::new(Vec::new()));
     let server_requests = Arc::clone(&requests);
     let server_proofs = Arc::clone(&proofs);
+    let closed = Arc::new(tokio::sync::Notify::new());
+    let server_closed = Arc::clone(&closed);
     let server = tokio::spawn(async move {
         let mut connections = tokio::task::JoinSet::new();
         for paused in [false, true, true, false] {
             let (stream, _) = listener.accept().await.unwrap();
             let proofs = Arc::clone(&server_proofs);
             let requests = Arc::clone(&server_requests);
+            let closed = Arc::clone(&server_closed);
             connections.spawn(async move {
                 let handshake = move |request: &HandshakeRequest, response: HandshakeResponse| {
                     proofs.lock().unwrap().push(assertion_payload(
@@ -793,7 +909,6 @@ async fn paused_runtime_cannot_continue_on_an_admitted_websocket(mode: RuntimeAu
                 else {
                     return;
                 };
-                // Keep admitted sockets usable: only another handshake observes the pause.
                 while let Some(Ok(message)) = socket.next().await {
                     if message.is_text() {
                         requests.fetch_add(/*val*/ 1, Ordering::SeqCst);
@@ -803,6 +918,15 @@ async fn paused_runtime_cannot_continue_on_an_admitted_websocket(mode: RuntimeAu
                                 .await
                                 .unwrap();
                         }
+                        // The server's authorization loop closes an admitted socket on pause.
+                        socket.close(None).await.unwrap();
+                        while let Some(Ok(message)) = socket.next().await {
+                            if message.is_close() {
+                                break;
+                            }
+                        }
+                        closed.notify_one();
+                        break;
                     }
                 }
             });
@@ -821,6 +945,9 @@ async fn paused_runtime_cannot_continue_on_an_admitted_websocket(mode: RuntimeAu
     };
     let mut session = harness.client.new_session();
     complete(&mut session, &harness).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), closed.notified())
+        .await
+        .expect("client acknowledged the server close");
     let error = complete(&mut session, &harness).await.unwrap_err();
     assert_paused(&error);
     drop(session);

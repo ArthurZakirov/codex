@@ -2,17 +2,21 @@ use std::fs;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::sync::Weak;
 use std::time::Duration;
 
 use anyhow::Context;
 use anyhow::Result;
 use codex_core::TurnInputRequest;
 use codex_core::config::Config;
+use codex_extension_api::ConversationHistorySnapshot;
+use codex_extension_api::ExtensionData;
 use codex_extension_api::ExtensionFuture;
 use codex_extension_api::ExtensionRegistryBuilder;
 use codex_extension_api::McpServerContribution;
 use codex_extension_api::McpServerContributionContext;
 use codex_extension_api::McpServerContributor;
+use codex_extension_api::McpToolContext;
 use codex_extension_api::McpToolResultInput;
 use codex_extension_api::McpToolSource;
 use codex_extension_api::ResponseItem;
@@ -20,6 +24,8 @@ use codex_extension_api::ToolLifecycleContributor;
 use codex_extension_api::ToolLifecycleFuture;
 use codex_extension_api::ToolStartInput;
 use codex_features::Feature;
+use codex_login::AuthHeaders;
+use codex_login::CodexAuth;
 use codex_mcp::CODEX_APPS_MCP_SERVER_NAME;
 use codex_protocol::mcp::CallToolResult;
 use codex_protocol::models::ContentItem;
@@ -61,6 +67,7 @@ struct RecordedHistory {
     call_id: String,
     arguments: String,
     items: Vec<ResponseItem>,
+    snapshot: Weak<dyn ConversationHistorySnapshot>,
     mcp_tool: Option<(String, Option<String>, McpToolSource)>,
 }
 
@@ -91,10 +98,10 @@ impl McpServerContributor<Config> for ExtensionOwnedAppsServer {
         Box::pin(async move {
             let config = serde_json::from_value(json!({ "url": self.url }))
                 .expect("test Apps MCP server config should be valid");
-            vec![McpServerContribution::Set {
-                name: CODEX_APPS_MCP_SERVER_NAME.to_string(),
-                config: Box::new(config),
-            }]
+            vec![McpServerContribution::set(
+                CODEX_APPS_MCP_SERVER_NAME.to_string(),
+                Box::new(config),
+            )]
         })
     }
 }
@@ -109,6 +116,7 @@ impl ToolLifecycleContributor for ConversationHistoryRecorder {
                     call_id: input.call_id.to_owned(),
                     arguments: input.payload.log_payload().into_owned(),
                     items: input.conversation_history.items().cloned().collect(),
+                    snapshot: Arc::downgrade(&input.conversation_history),
                     mcp_tool: input.mcp_tool.map(|tool| {
                         (
                             tool.tool_info().server_name().to_owned(),
@@ -118,6 +126,21 @@ impl ToolLifecycleContributor for ConversationHistoryRecorder {
                     }),
                 });
         })
+    }
+
+    fn mcp_tool_request_meta(
+        &self,
+        _thread: &ExtensionData,
+        _turn: &ExtensionData,
+        tool: &McpToolContext,
+        history: &dyn ConversationHistorySnapshot,
+    ) -> Option<(&'static str, Value)> {
+        let (call_id, _) = tool.native_realtime_origin()?;
+        let histories = self.histories.lock().expect("recorded histories");
+        let start = histories.iter().find(|entry| entry.call_id == call_id)?;
+        assert!(std::ptr::addr_eq(start.snapshot.as_ptr(), history));
+        matches!(tool.source(), McpToolSource::Connector)
+            .then(|| ("test-history-items", json!(history.items().count())))
     }
 }
 
@@ -231,30 +254,37 @@ async fn tool_start_receives_conversation_history() -> Result<()> {
     Ok(())
 }
 
-#[test_case(AppsServerOwner::Host, McpToolSource::Connector; "host_owned_apps")]
-#[test_case(AppsServerOwner::Extension, McpToolSource::Other; "extension_owned_apps")]
+#[test_case(AppsServerOwner::Host, McpToolSource::Connector, McpCallMode::Direct; "host_owned_apps")]
+#[test_case(AppsServerOwner::Host, McpToolSource::Connector, McpCallMode::CodeMode; "host_owned_apps_code_mode")]
+#[test_case(AppsServerOwner::Extension, McpToolSource::Other, McpCallMode::Direct; "extension_owned_apps")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn tool_start_receives_executed_mcp_call_for_connector(
     owner: AppsServerOwner,
     expected_source: McpToolSource,
+    mode: McpCallMode,
 ) -> Result<()> {
     skip_if_no_network!(Ok(()));
 
     let server = responses::start_mock_server().await;
     let apps_server = AppsTestServer::mount(&server).await?;
     let call_id = "calendar-lifecycle-call";
+    let call = match mode {
+        McpCallMode::Direct => responses::ev_function_call_with_namespace(
+            call_id,
+            SEARCH_CALENDAR_NAMESPACE,
+            SEARCH_CALENDAR_LIST_TOOL,
+            "{}",
+        ),
+        McpCallMode::CodeMode => responses::ev_custom_tool_call(
+            call_id,
+            "exec",
+            "text(await tools.mcp__codex_apps__calendar_list_events({}));",
+        ),
+    };
     responses::mount_sse_sequence(
         &server,
         vec![
-            responses::sse(vec![
-                responses::ev_function_call_with_namespace(
-                    call_id,
-                    SEARCH_CALENDAR_NAMESPACE,
-                    SEARCH_CALENDAR_LIST_TOOL,
-                    "{}",
-                ),
-                responses::ev_completed("first-response"),
-            ]),
+            responses::sse(vec![call, responses::ev_completed("first-response")]),
             responses::sse(vec![
                 responses::ev_assistant_message("assistant-1", "done"),
                 responses::ev_completed("second-response"),
@@ -273,21 +303,32 @@ async fn tool_start_receives_executed_mcp_call_for_connector(
     }
     let test = apps_enabled_builder(apps_server.chatgpt_base_url)
         .with_extensions(Arc::new(extensions.build()))
+        .with_config(move |config| {
+            if matches!(mode, McpCallMode::CodeMode) {
+                config
+                    .features
+                    .enable(Feature::CodeMode)
+                    .expect("enable Code Mode");
+            }
+        })
         .build_with_auto_env(&server)
         .await?;
     wait_for_mcp_server(&test.codex, CODEX_APPS_MCP_SERVER_NAME).await?;
 
     test.submit_text_turn("List my calendar events.").await?;
 
-    {
+    let (mcp_call_id, item_count) = {
         let histories = recorder
             .histories
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let [history] = histories.as_slice() else {
-            panic!("expected one tool start, got {}", histories.len());
-        };
-        assert_eq!(history.call_id, call_id);
+        let mut calls = histories.iter().filter(|entry| entry.mcp_tool.is_some());
+        let history = calls.next().expect("expected an MCP tool start");
+        assert!(calls.next().is_none());
+        if matches!(mode, McpCallMode::Direct) {
+            assert_eq!(histories.len(), 1);
+            assert_eq!(history.call_id, call_id);
+        }
         assert_eq!(
             history.mcp_tool,
             Some((
@@ -296,9 +337,15 @@ async fn tool_start_receives_executed_mcp_call_for_connector(
                 expected_source,
             )),
         );
-    }
+        (history.call_id.clone(), history.items.len())
+    };
 
-    let executed_call = recorded_apps_tool_call_by_call_id(&server, call_id).await;
+    let executed_call = recorded_apps_tool_call_by_call_id(&server, &mcp_call_id).await;
+    let count = executed_call.pointer("/params/_meta/test-history-items");
+    match owner {
+        AppsServerOwner::Host => assert_eq!(count, Some(&json!(item_count))),
+        AppsServerOwner::Extension => assert_eq!(count, None),
+    }
     assert_eq!(
         executed_call
             .pointer("/params/name")
@@ -369,12 +416,19 @@ async fn mcp_result_processing_precedes_completion(
 
     let server = responses::start_mock_server().await;
     let apps_server = AppsTestServer::mount(&server).await?;
-    let server_result: CallToolResult = serde_json::from_value(json!({
+    let mut server_result: CallToolResult = serde_json::from_value(json!({
         "content": [{"type": "text", "text": "server result"}],
         "structuredContent": {"text": "server result"},
         "isError": false,
         "_meta": {"private-mcp-metadata": "server"},
     }))?;
+    let unsupported_audio = matches!(processing, McpResultProcessing::Unchanged);
+    if unsupported_audio {
+        server_result.structured_content = None;
+        server_result
+            .content
+            .push(json!({"type": "audio", "data": "YQ==", "mimeType": "audio/wav"}));
+    }
     let response_result = server_result.clone();
     Mock::given(body_partial_json(json!({"method": "tools/call"})))
         .respond_with(move |request: &Request| {
@@ -400,7 +454,12 @@ async fn mcp_result_processing_precedes_completion(
             }))?)
         }
     };
-    let expected_result = replacement.clone().unwrap_or_else(|| server_result.clone());
+    let mut expected_result = replacement.clone().unwrap_or_else(|| server_result.clone());
+    if unsupported_audio {
+        expected_result.content[1] = json!({
+            "type": "text", "text": "<audio content omitted because you do not support audio input>",
+        });
+    }
     let (entered_tx, entered_rx) = oneshot::channel();
     let contributor = Arc::new(BlockingMcpResultContributor {
         entered: Mutex::new(Some(entered_tx)),
@@ -409,11 +468,27 @@ async fn mcp_result_processing_precedes_completion(
     });
     let mut extensions = ExtensionRegistryBuilder::<Config>::new();
     extensions.tool_lifecycle_contributor(contributor.clone());
+    let mut headers = http::HeaderMap::new();
+    headers.insert("authorization", "Bearer session-token".parse()?);
+    headers.insert("chatgpt-account-id", "account_id".parse()?);
     let test = apps_enabled_builder(apps_server.chatgpt_base_url)
+        .with_auth(CodexAuth::Headers(AuthHeaders::new(headers)))
         .with_extensions(Arc::new(extensions.build()))
         .with_config(move |config| {
             if matches!(mode, McpCallMode::CodeMode) {
                 let _ = config.features.enable(Feature::CodeMode);
+            } else {
+                config.model_provider.include_internal_metadata = true;
+                config.model_provider.requires_openai_auth = true;
+                let passthrough = Feature::ConnectorToolResultPassthrough;
+                config
+                    .features
+                    .enable(passthrough)
+                    .expect("enable connector result passthrough");
+                config
+                    .features
+                    .enable(Feature::ExecutedToolCallMetadata)
+                    .expect("enable tool-call metadata");
             }
         })
         .build_with_auto_env(&server)
@@ -491,10 +566,21 @@ async fn mcp_result_processing_precedes_completion(
         McpCallMode::Direct => request.function_call_output(call_id),
         McpCallMode::CodeMode => request.custom_tool_call_output(call_id),
     };
+    if matches!(mode, McpCallMode::Direct) {
+        let call = &output["internal_chat_message_metadata_passthrough"]["executed_tool_calls"][0];
+        assert!(
+            call.get("tool_result").is_none(),
+            "custom Responses destination"
+        );
+        assert_eq!(call["tool_result_metadata"], json!(expected_result.meta));
+    }
     let output = output["output"].to_string();
     assert!(
         output.contains(
-            expected_result.content[0]["text"]
+            expected_result
+                .content
+                .last()
+                .context("fixture should contain content")?["text"]
                 .as_str()
                 .expect("fixture should contain text")
         )

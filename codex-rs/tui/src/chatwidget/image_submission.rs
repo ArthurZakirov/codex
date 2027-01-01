@@ -28,7 +28,7 @@ impl ChatWidget {
     ) {
         let id = uuid::Uuid::new_v4();
         let images = message.local_images.clone();
-        let remote_bytes = message.remote_image_urls.iter().map(String::len).sum();
+        let remote_bytes = message.remote_image_urls.iter().map(|url| url.len()).sum();
         let (mut tx, result) = oneshot::channel();
         let events = self.app_event_tx.clone();
         tokio::spawn(async move {
@@ -97,12 +97,23 @@ impl ChatWidget {
         self.request_redraw();
     }
 
+    pub(crate) fn hold_cloud_input(&mut self) {
+        self.pending_cloud_status = None;
+        self.thread_stream_disconnected = true;
+        self.requeue_image_submission();
+    }
+
     pub(super) fn requeue_image_submission(&mut self) {
-        if let Some(pending) = self.pending_image_submission.take() {
+        if let Some(mut pending) = self.pending_image_submission.take() {
             self.input_queue
                 .queued_user_messages
                 .push_front(QueuedUserMessage {
                     source: pending.source,
+                    prepared_images: if self.thread_stream_disconnected {
+                        pending.result.try_recv().ok().and_then(Result::ok)
+                    } else {
+                        None
+                    },
                     ..QueuedUserMessage::new(pending.message, QueuedInputAction::Literal)
                 });
             self.input_queue

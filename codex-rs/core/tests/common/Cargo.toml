@@ -26,6 +26,7 @@ codex-extension-api = { workspace = true }
 codex-exec-server = { workspace = true }
 codex-guardian-context = { workspace = true }
 codex-guardian-v2 = { workspace = true }
+codex-guardian-v3 = { workspace = true }
 codex-home = { workspace = true }
 codex-features = { workspace = true }
 codex-hooks = { workspace = true }
@@ -36,6 +37,7 @@ codex-network-proxy = { workspace = true }
 codex-protocol = { workspace = true }
 codex-thread-store = { workspace = true }
 codex-utils-absolute-path = { workspace = true }
+codex-utils-cached-str = { workspace = true }
 codex-utils-cargo-bin = { workspace = true }
 codex-utils-path-uri = { workspace = true }
 codex-utils-rustls-provider = { workspace = true }

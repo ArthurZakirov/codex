@@ -9,8 +9,11 @@ use std::collections::HashMap;
 use std::collections::HashSet;
 use std::collections::VecDeque;
 use std::ops::Deref;
+use std::ops::Range;
 use std::path::PathBuf;
+use std::sync::Arc;
 
+use crate::bottom_pane::CommandPrefixHandling;
 use crate::bottom_pane::LocalImageAttachment;
 use crate::bottom_pane::MentionBinding;
 use crate::bottom_pane::QueuedInputAction;
@@ -38,7 +41,7 @@ pub(crate) struct UserMessage {
     ///
     /// Unlike `local_images`, these are not created by TUI image attach/paste
     /// flows. The TUI can restore and remove them while editing/backtracking.
-    pub(crate) remote_image_urls: Vec<String>,
+    pub(crate) remote_image_urls: Vec<Arc<str>>,
     pub(crate) text_elements: Vec<TextElement>,
     pub(crate) mention_bindings: Vec<MentionBinding>,
 }
@@ -63,7 +66,10 @@ pub(super) enum ShellEscapePolicy {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum UserMessageSource {
+    StartupPrompt,
     Prompt,
+    /// The arguments of a /plan command. Rejection must restore the command as well.
+    InlinePlan,
     DirectEnter,
     QuestionAnswer,
     SafetyRecourse,
@@ -72,9 +78,27 @@ pub(super) enum UserMessageSource {
 /// Whether a recovered message can be submitted without risking a duplicate.
 #[derive(Debug, Clone, PartialEq)]
 pub(super) enum MessageDelivery {
+    RestoreIfInterrupted(Vec<std::sync::Arc<str>>),
+    /// An admitted steer awaiting its echo. Esc on its turn may request a retry.
+    HeldSteer {
+        client_id: String,
+        turn_id: String,
+    },
+    /// Keep the receipt ID through handoff so a held echo can cancel an explicit retry.
+    RetrySteer {
+        client_id: String,
+        turn_id: String,
+        ready: bool,
+    },
+    AwaitingAttachment(Box<crate::app_command::AppCommand>),
     Unsent,
+    AwaitingDispatch(DispatchReceipt),
     Unconfirmed(Option<String>),
 }
+
+/// Shared with snapshots taken while the command is in the app mailbox. Dispatch
+/// records the client ID for reconciliation. Restoring the input first records None.
+pub(super) type DispatchReceipt = std::sync::Arc<std::sync::OnceLock<Option<String>>>;
 
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct QueuedUserMessage {
@@ -82,15 +106,52 @@ pub(super) struct QueuedUserMessage {
     pub(super) prepared_images: Option<Vec<UserInput>>,
     pub(super) action: QueuedInputAction,
     pub(super) delivery: MessageDelivery,
+    /// A recovered item must not replace a live draft, even if Esc changes its delivery.
+    pub(super) protect_draft_on_recall: bool,
+    /// Legacy echoes are ambiguous only among steers admitted to the same turn.
+    pub(super) legacy_steer_turn: Option<String>,
     pub(super) pending_pastes: Vec<(String, String)>,
     pub(super) source: UserMessageSource,
 }
 
 impl QueuedUserMessage {
+    pub(super) fn has_literal_prefix_on_recall(&self) -> bool {
+        match self.action {
+            QueuedInputAction::Literal => true,
+            QueuedInputAction::Plain => self.user_message.text.trim_start().starts_with('/'),
+            QueuedInputAction::ParseSlash
+            | QueuedInputAction::PersistentCommand
+            | QueuedInputAction::RunShell => false,
+        }
+    }
+
+    pub(super) fn steer_turn_id(&self) -> Option<&str> {
+        match &self.delivery {
+            MessageDelivery::HeldSteer { turn_id, .. }
+            | MessageDelivery::RetrySteer { turn_id, .. } => Some(turn_id),
+            _ => None,
+        }
+    }
+
+    pub(super) fn is_unconfirmed(&self) -> bool {
+        matches!(
+            self.delivery,
+            MessageDelivery::Unconfirmed(_)
+                | MessageDelivery::AwaitingDispatch(_)
+                | MessageDelivery::HeldSteer { .. }
+                | MessageDelivery::RetrySteer { ready: false, .. }
+        )
+    }
+
     pub(super) fn unconfirmed_user_message_id(&self) -> Option<&str> {
         match &self.delivery {
             MessageDelivery::Unconfirmed(id) => id.as_deref(),
-            MessageDelivery::Unsent => None,
+            MessageDelivery::AwaitingDispatch(receipt) => receipt.get()?.as_deref(),
+            MessageDelivery::HeldSteer { client_id, .. }
+            | MessageDelivery::RetrySteer { client_id, .. } => Some(client_id),
+            MessageDelivery::Unsent
+            | MessageDelivery::RestoreIfInterrupted(_)
+            | MessageDelivery::AwaitingAttachment(_) => None,
         }
     }
 
@@ -100,6 +161,8 @@ impl QueuedUserMessage {
             prepared_images: None,
             action,
             delivery: MessageDelivery::Unsent,
+            protect_draft_on_recall: false,
+            legacy_steer_turn: None,
             pending_pastes: Vec::new(),
             source: UserMessageSource::Prompt,
         }
@@ -133,9 +196,10 @@ pub(super) enum QueueDrain {
 #[derive(Debug, Clone, PartialEq, Default)]
 pub(super) struct ThreadComposerState {
     pub(super) text: String,
-    pub(super) shell_mode: Option<bool>,
+    pub(super) command_prefix: CommandPrefixHandling,
+    pub(super) disconnected_command: Option<crate::bottom_pane::DisconnectedCommandState>,
     pub(super) local_images: Vec<LocalImageAttachment>,
-    pub(super) remote_image_urls: Vec<String>,
+    pub(super) remote_image_urls: Vec<Arc<str>>,
     pub(super) text_elements: Vec<TextElement>,
     pub(super) mention_bindings: Vec<MentionBinding>,
     pub(super) pending_pastes: Vec<(String, String)>,
@@ -159,7 +223,7 @@ pub(crate) struct ThreadInputState {
     pub(crate) pending_thread_settings:
         Option<codex_app_server_protocol::ThreadSettingsUpdatedNotification>,
     pub(super) initial_user_message: Option<UserMessage>,
-    pub(super) startup_submission: Option<crate::bottom_pane::ComposerDraftSnapshot>,
+    pub(super) startup_submission: Option<super::startup_submission::StartupSubmission>,
     pub(super) composer: Option<ThreadComposerState>,
     pub(super) safety_buffering_prompt: Option<UserMessage>,
     pub(super) safety_buffering_source: UserMessageSource,
@@ -170,6 +234,7 @@ pub(crate) struct ThreadInputState {
     pub(super) queued_user_messages: VecDeque<QueuedUserMessage>,
     pub(super) queued_user_message_history_records: VecDeque<UserMessageHistoryRecord>,
     pub(crate) recovered_queue: bool,
+    pub(crate) recovered_answers: bool,
     /// Reconcile delivery against resumed history after recovery or an idle thread switch.
     pub(crate) reconnect_pending: bool,
     pub(super) user_turn_pending_start: bool,
@@ -177,15 +242,27 @@ pub(crate) struct ThreadInputState {
     pub(super) submit_pending_steers_after_interrupt: bool,
     pub(super) current_collaboration_mode: CollaborationMode,
     pub(super) active_collaboration_mask: Option<CollaborationModeMask>,
+    pub(super) effort_before_persistent: HashMap<super::ModeKind, ReasoningEffortConfig>,
     pub(super) plan_mode_reasoning_effort: Option<ReasoningEffortConfig>,
     pub(super) status_surface_overrides: StatusSurfaceOverrides,
     pub(super) task_running: bool,
     pub(super) agent_turn_running: bool,
+    pub(super) input_turn_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ThreadInputStateRestoreMode {
     pub(crate) preserve_in_flight_turn: bool,
+}
+
+impl UserMessage {
+    pub(super) fn prepend_prefix(&mut self, prefix: &str) {
+        self.text.insert_str(0, prefix);
+        for element in &mut self.text_elements {
+            element.byte_range.start += prefix.len();
+            element.byte_range.end += prefix.len();
+        }
+    }
 }
 
 impl From<String> for UserMessage {
@@ -220,6 +297,9 @@ pub(crate) struct PendingSteer {
     pub(crate) client_id: String,
     /// The admission identifies the turn whose interruption can discard this input.
     pub(super) admitted_turn_id: Option<String>,
+    pub(super) retry_on_interrupt: bool,
+    /// After a stream gap, only a matching receipt can release queued follow-ups.
+    pub(super) needs_confirmation: bool,
     pub(super) optimistically_rendered: bool,
     pub(super) user_message: UserMessage,
     pub(super) history_record: UserMessageHistoryRecord,
@@ -497,7 +577,7 @@ pub(super) fn user_message_for_restore(
             ..message
         },
         UserMessageHistoryRecord::Override(_) | UserMessageHistoryRecord::UserMessageText => {
-            if let Some(text) = crate::async_question_reply::display_text(&message.text) {
+            if let Some(text) = crate::async_question_reply::editable_text(&message.text) {
                 message.text = text;
                 message.text_elements.clear();
             }
@@ -595,53 +675,216 @@ pub(crate) struct UserMessageDisplay {
     pub(crate) message: String,
     // Keep distinct replies distinct when their visible question and answer text match.
     pub(super) replies: Vec<crate::async_question_reply::AsyncQuestionReply>,
-    pub(crate) remote_image_urls: Vec<String>,
+    pub(crate) remote_image_urls: Vec<Arc<str>>,
     pub(crate) local_images: Vec<PathBuf>,
     pub(crate) text_elements: Vec<TextElement>,
 }
 
-pub(crate) fn mention_bindings_from_user_inputs(
+impl UserMessageDisplay {
+    pub(crate) fn editable_reply_text(&self) -> Option<String> {
+        (!self.replies.is_empty())
+            .then(|| crate::async_question_reply::editable_replies(&self.replies))
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum MentionProjection {
+    Unchanged,
+    Cloud { plugins_enabled: bool },
+}
+
+impl MentionProjection {
+    /// Give Desktop's Cloud links the same spans as links inserted by the TUI.
+    pub(crate) fn annotate(self, items: &[UserInput]) -> Option<Vec<UserInput>> {
+        let Self::Cloud { plugins_enabled } = self else {
+            return None;
+        };
+        if !items.iter().any(|item| {
+        matches!(item, UserInput::Text { text, .. }
+            if text.contains("app://") || text.contains("skill://") || plugins_enabled && text.contains("plugin://"))
+    }) {
+        return None;
+    }
+
+        let text = items
+            .iter()
+            .filter_map(|item| match item {
+                UserInput::Text { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<String>();
+        let (request, request_start) =
+            crate::user_prompt::extract_prompt_request_with_offset(&text);
+        let mut annotated = None;
+        for (range, label) in crate::mention_codec::inline_cloud_mentions(request, plugins_enabled)
+        {
+            annotate_mention_element(
+                items,
+                &mut annotated,
+                request_start + range.start..request_start + range.end,
+                Some(label),
+            );
+        }
+        annotated
+    }
+}
+
+fn annotate_mention_element(
     items: &[UserInput],
-    message: &str,
-) -> Vec<MentionBinding> {
-    let mention_start = |sigil: char, mention: &str| {
+    annotated: &mut Option<Vec<UserInput>>,
+    range: Range<usize>,
+    placeholder: Option<String>,
+) {
+    let mut offset = 0;
+    for (index, item) in annotated.as_deref().unwrap_or(items).iter().enumerate() {
+        let UserInput::Text {
+            text,
+            text_elements,
+        } = item
+        else {
+            continue;
+        };
+        let base = offset;
+        offset += text.len();
+        if range.start < base || range.end > offset {
+            continue;
+        }
+        let start = range.start - base;
+        let end = range.end - base;
+        if text.get(start..end).is_none()
+            || text_elements
+                .iter()
+                .any(|element| start < element.byte_range.end && element.byte_range.start < end)
+        {
+            return;
+        }
+        let insert_at = text_elements.partition_point(|element| element.byte_range.start < start);
+        let items = annotated.get_or_insert_with(|| items.to_vec());
+        if let UserInput::Text { text_elements, .. } = &mut items[index] {
+            text_elements.insert(
+                insert_at,
+                AppServerTextElement::new(
+                    codex_app_server_protocol::ByteRange { start, end },
+                    placeholder,
+                ),
+            );
+        }
+        return;
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn mention_bindings_from_user_inputs(items: &[UserInput]) -> Vec<MentionBinding> {
+    recalled_mentions(items).0
+}
+
+/// Supply missing editable spans before the display decoder rebases them around wire links.
+pub(crate) fn recalled_mentions(items: &[UserInput]) -> (Vec<MentionBinding>, Vec<TextElement>) {
+    // Compare all positions in the wire text. Display text can omit context and shorten links.
+    let mut raw_text = String::new();
+    let mut text_parts = Vec::new();
+    for item in items {
+        if let UserInput::Text {
+            text,
+            text_elements,
+        } = item
+        {
+            text_parts.push((raw_text.len(), text.as_str(), text_elements));
+            raw_text.push_str(text);
+        }
+    }
+    let (_, request_start) = crate::user_prompt::extract_prompt_request_with_offset(&raw_text);
+    let mut claimed = HashSet::new();
+    let mut spans = Vec::new();
+    let selected_position = |sigil: char, mention: &str, claimed: &HashSet<usize>| {
         let token = format!("{sigil}{mention}");
-        message.match_indices(&token).find_map(|(start, _)| {
-            let end = start + token.len();
-            message
-                .as_bytes()
-                .get(end)
-                .is_none_or(|byte| !byte.is_ascii_alphanumeric() && !matches!(byte, b'_' | b'-'))
-                .then_some(start)
+        text_parts.iter().find_map(|(offset, text, elements)| {
+            elements.iter().find_map(|element| {
+                let start = element.byte_range.start;
+                (!claimed.contains(&(offset + start))
+                    && offset + start >= request_start
+                    && text.get(start..element.byte_range.end) == Some(token.as_str()))
+                .then_some(offset + start)
+            })
         })
     };
-    let mut mention_bindings: Vec<MentionBinding> = items
-        .iter()
-        .filter_map(|item| match item {
+    let native_position = |sigil: char, mention: &str, claimed: &HashSet<usize>| {
+        let token = format!("{sigil}{mention}");
+        selected_position(sigil, mention, claimed).or_else(|| {
+            let mut cursor = request_start;
+            while let Some(range) =
+                crate::bottom_pane::find_next_mention_token_range(&raw_text, &token, cursor)
+            {
+                if !claimed.contains(&range.start)
+                    && text_parts.iter().all(|(offset, _, elements)| {
+                        elements.iter().all(|element| {
+                            range.start >= offset.saturating_add(element.byte_range.end)
+                                || range.end <= offset.saturating_add(element.byte_range.start)
+                        })
+                    })
+                {
+                    return Some(range.start);
+                }
+                cursor = range.end;
+            }
+            None
+        })
+    };
+    let mut mention_bindings = Vec::new();
+    for &(offset, text, text_elements) in &text_parts {
+        for element in text_elements {
+            let start = element.byte_range.start;
+            if offset + start >= request_start
+                && let Some(placeholder) = element.placeholder()
+                && let Some(binding) = crate::mention_codec::linked_mention_element(
+                    text,
+                    start..element.byte_range.end,
+                    placeholder,
+                )
+            {
+                mention_bindings.push((offset + start, binding));
+            }
+        }
+    }
+    let linked_count = mention_bindings.len();
+    for item in items {
+        let binding = match item {
             UserInput::Skill { name, path } => Some(MentionBinding {
                 sigil: TOOL_MENTION_SIGIL,
                 mention: name.clone(),
                 path: path.to_string_lossy().into_owned(),
             }),
             UserInput::Mention { name, path } => {
-                let plugin_id = path.strip_prefix("plugin://");
-                let mention = if let Some(plugin_id) = plugin_id {
-                    plugin_id
+                let (sigil, mention) = if let Some(plugin_id) = path.strip_prefix("plugin://") {
+                    let primary = plugin_id
                         .split_once('@')
-                        .map(|(plugin_name, _)| plugin_name)
-                        .unwrap_or(plugin_id)
-                        .to_string()
+                        .map_or(plugin_id, |(slug, _)| slug);
+                    let alternate = name.as_str();
+                    let generated = crate::bottom_pane::plugin_mention_name(primary, alternate);
+                    let candidates = [
+                        (PLUGIN_TEXT_MENTION_SIGIL, primary),
+                        (TOOL_MENTION_SIGIL, primary),
+                        (PLUGIN_TEXT_MENTION_SIGIL, alternate),
+                        (TOOL_MENTION_SIGIL, alternate),
+                        (PLUGIN_TEXT_MENTION_SIGIL, generated.as_str()),
+                    ];
+                    let (sigil, label) = candidates
+                        .into_iter()
+                        .find(|(sigil, label)| selected_position(*sigil, label, &claimed).is_some())
+                        .or_else(|| {
+                            candidates.into_iter().find(|(sigil, label)| {
+                                native_position(*sigil, label, &claimed).is_some()
+                            })
+                        })
+                        .unwrap_or((TOOL_MENTION_SIGIL, primary));
+                    (sigil, label.to_string())
                 } else if path.starts_with("app://") {
-                    codex_connectors::metadata::connector_mention_slug_from_name(name)
+                    (
+                        TOOL_MENTION_SIGIL,
+                        codex_connectors::metadata::connector_mention_slug_from_name(name),
+                    )
                 } else {
-                    name.clone()
-                };
-                let sigil = if plugin_id.is_some()
-                    && mention_start(PLUGIN_TEXT_MENTION_SIGIL, &mention).is_some()
-                {
-                    PLUGIN_TEXT_MENTION_SIGIL
-                } else {
-                    TOOL_MENTION_SIGIL
+                    (TOOL_MENTION_SIGIL, name.clone())
                 };
                 Some(MentionBinding {
                     sigil,
@@ -654,62 +897,95 @@ pub(crate) fn mention_bindings_from_user_inputs(
             | UserInput::LocalImage { .. }
             | UserInput::Audio { .. }
             | UserInput::LocalAudio { .. } => None,
-        })
-        .collect();
-    for item in items {
-        let UserInput::Text {
-            text,
-            text_elements,
-        } = item
-        else {
-            continue;
         };
+        let Some(binding) = binding else { continue };
+        // Only local plugin links can carry the activation fallback. A remote
+        // plugin ID may also belong to a separate, unlinked selection.
+        let local_plugin = binding
+            .path
+            .strip_prefix("plugin://")
+            .is_some_and(|id| codex_plugin::PluginId::parse(id).is_ok());
+        if (local_plugin
+            || (binding.sigil == TOOL_MENTION_SIGIL
+                && codex_core_plugins::remote::is_cloud_skill_uri(&binding.path)))
+            && selected_position(binding.sigil, &binding.mention, &claimed).is_none()
+            && mention_bindings[..linked_count]
+                .iter()
+                .any(|(_, linked)| linked.path == binding.path)
+        {
+            continue;
+        }
+        if let Some(position) = native_position(binding.sigil, &binding.mention, &claimed) {
+            if selected_position(binding.sigil, &binding.mention, &claimed).is_none() {
+                let end = position + binding.sigil.len_utf8() + binding.mention.len();
+                spans.push(TextElement::new(
+                    (position..end).into(),
+                    Some(raw_text[position..end].to_string()),
+                ));
+            }
+            claimed.insert(position);
+            mention_bindings.push((position, binding));
+        } else if !crate::mention_codec::is_cloud_plugin_mention_path(&binding.path) {
+            mention_bindings.push((usize::MAX, binding));
+        }
+    }
+    let mut positions: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (offset, text, text_elements) in text_parts {
         for element in text_elements {
-            if let Some((mention, path, end)) =
-                crate::task_mentions::parse_task_link(text, element.byte_range.start)
-                && end == element.byte_range.end
-                && element
-                    .placeholder()
-                    .and_then(|placeholder| placeholder.strip_prefix('@'))
-                    == Some(mention.as_str())
+            let start = element.byte_range.start;
+            if !claimed.contains(&(offset + start))
+                && offset + start >= request_start
+                && let Some(token) = text.get(start..element.byte_range.end)
+                && token.starts_with(['$', '@'])
+                && element.placeholder().is_none_or(|label| label == token)
             {
-                mention_bindings.push(MentionBinding {
-                    sigil: '@',
-                    mention,
-                    path,
-                });
+                positions.entry(token).or_default().push(offset + start);
             }
         }
     }
-    mention_bindings.sort_by_key(|binding| {
-        let token = if crate::task_mentions::valid_thread_path(&binding.path).is_some() {
-            crate::task_mentions::format_task_link(&binding.mention, &binding.path)
-        } else {
-            format!("{}{}", binding.sigil, binding.mention)
+    // Submission deduplicates native inputs. Restore their repeated selections so a
+    // same-name linked plugin keeps its position when the composer rebinds by label.
+    let mut plugin_tokens: HashMap<_, Vec<usize>> = mention_bindings
+        .iter()
+        .filter(|(_, b)| crate::mention_codec::is_cloud_plugin_mention_path(&b.path))
+        .map(|(_, b)| (format!("{}{}", b.sigil, b.mention), Vec::new()))
+        .collect();
+    for (index, (_, binding)) in mention_bindings.iter().enumerate().skip(linked_count) {
+        let token = format!("{}{}", binding.sigil, binding.mention);
+        if let Some(indices) = plugin_tokens.get_mut(&token) {
+            indices.push(index);
+        }
+    }
+    let mut unassigned = HashSet::new();
+    for (token, group) in plugin_tokens {
+        let Some(extra) = positions.remove(token.as_str()) else {
+            continue;
         };
-        let mut text_offset = 0;
-        items
-            .iter()
-            .find_map(|item| {
-                let UserInput::Text {
-                    text,
-                    text_elements,
-                } = item
-                else {
-                    return None;
-                };
-                let offset = text_offset;
-                text_offset += text.len();
-                text_elements.iter().find_map(|element| {
-                    (text.get(element.byte_range.start..element.byte_range.end)
-                        == Some(token.as_str()))
-                    .then_some(offset + element.byte_range.start)
-                })
-            })
-            .or_else(|| mention_start(binding.sigil, &binding.mention))
-            .unwrap_or(usize::MAX)
-    });
-    mention_bindings
+        if let [index] = group.as_slice()
+            && !mention_bindings[*index].1.path.starts_with("plugin://")
+        {
+            let binding = mention_bindings[*index].1.clone();
+            mention_bindings.extend(extra.into_iter().map(|start| (start, binding.clone())));
+        } else {
+            // Older turns omitted unavailable plugins. Even the first matching
+            // span may belong to a missing ID. Keep the text and any explicit links.
+            unassigned.extend(extra);
+            for index in group {
+                let (start, binding) = &mention_bindings[index];
+                if binding.path.starts_with("plugin://") {
+                    unassigned.insert(*start);
+                }
+            }
+        }
+    }
+    mention_bindings.retain(|(start, _)| !unassigned.contains(start));
+    mention_bindings.sort_by_key(|(position, _)| *position);
+    let bindings = mention_bindings
+        .into_iter()
+        .map(|(_, binding)| binding)
+        .collect();
+    let display = ChatWidget::display_with_recalled_spans(items, spans, &unassigned);
+    (bindings, display.text_elements)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -719,11 +995,24 @@ pub(super) struct PendingSteerCompareKey {
 }
 
 impl ChatWidget {
+    pub(crate) fn mention_projection(&self) -> MentionProjection {
+        if self.thread_params_mode == crate::ThreadParamsMode::Cloud {
+            MentionProjection::Cloud {
+                plugins_enabled: self
+                    .config
+                    .features
+                    .enabled(codex_features::Feature::Plugins),
+            }
+        } else {
+            MentionProjection::Unchanged
+        }
+    }
+
     pub(super) fn user_message_display_from_parts(
         message: String,
         text_elements: Vec<TextElement>,
         local_images: Vec<PathBuf>,
-        remote_image_urls: Vec<String>,
+        remote_image_urls: Vec<Arc<str>>,
     ) -> UserMessageDisplay {
         let replies = crate::async_question_reply::parse(&message);
         let (message, prompt_request_offset) =
@@ -791,6 +1080,14 @@ impl ChatWidget {
     }
 
     pub(crate) fn user_message_display_from_inputs(items: &[UserInput]) -> UserMessageDisplay {
+        Self::display_with_recalled_spans(items, Vec::new(), &HashSet::new())
+    }
+
+    fn display_with_recalled_spans(
+        items: &[UserInput],
+        spans: Vec<TextElement>,
+        unassigned: &HashSet<usize>,
+    ) -> UserMessageDisplay {
         if items
             .iter()
             .any(|item| matches!(item, UserInput::Audio { .. } | UserInput::LocalAudio { .. }))
@@ -853,7 +1150,13 @@ impl ChatWidget {
             }
         }
 
-        (message, text_elements) = crate::task_mentions::decode_task_links(&message, text_elements);
+        text_elements.retain(|element| !unassigned.contains(&element.byte_range.start));
+        if !spans.is_empty() {
+            text_elements.extend(spans);
+            text_elements.sort_by_key(|element| element.byte_range.start);
+        }
+        (message, text_elements) =
+            crate::task_mentions::decode_mention_links(&message, text_elements);
 
         Self::user_message_display_from_parts(
             message,
@@ -884,6 +1187,34 @@ pub(super) fn remove_confirmed_queued_messages(
 }
 
 impl ThreadInputState {
+    /// Manual reopen replays history before restoring the queue. Check the turn that
+    /// owned the input, even when another client requested the stop.
+    pub(crate) fn reconcile_reopened_queue<'a>(
+        &mut self,
+        turns: impl DoubleEndedIterator<Item = &'a codex_app_server_protocol::Turn> + Clone,
+    ) {
+        use codex_app_server_protocol::TurnStatus;
+
+        let owner = |id: &str| turns.clone().rfind(|turn| turn.id == id);
+        self.recovered_queue |= self.queued_user_messages.iter().any(|message| {
+            message.protect_draft_on_recall
+                && match &message.delivery {
+                    MessageDelivery::Unsent => self
+                        .input_turn_id
+                        .as_deref()
+                        .and_then(owner)
+                        .is_some_and(|t| t.status == TurnStatus::Interrupted),
+                    // Keep a prior interrupt hold unless history settles every tagged turn.
+                    MessageDelivery::RestoreIfInterrupted(ids) => ids.iter().any(|id| {
+                        owner(id).is_none_or(|t| {
+                            !matches!(t.status, TurnStatus::Completed | TurnStatus::Failed)
+                        })
+                    }),
+                    _ => false,
+                }
+        });
+    }
+
     pub(crate) fn reconcile_confirmed_messages(&mut self, confirmed_ids: &[String]) {
         self.pending_steers
             .retain(|steer| !confirmed_ids.contains(&steer.client_id));
@@ -904,6 +1235,6 @@ impl ThreadInputState {
     pub(crate) fn has_unconfirmed_messages(&self) -> bool {
         self.queued_user_messages
             .iter()
-            .any(|message| matches!(message.delivery, MessageDelivery::Unconfirmed(_)))
+            .any(QueuedUserMessage::is_unconfirmed)
     }
 }

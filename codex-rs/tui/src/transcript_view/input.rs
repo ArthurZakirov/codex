@@ -7,6 +7,7 @@
 //! Wheel input accumulates fractional rows and discards the remainder when direction reverses.
 
 use crate::key_hint::KeyBindingListExt;
+use crate::keymap::START_TRANSCRIPT_SELECTION;
 use codex_protocol::ThreadId;
 use crossterm::event::KeyCode;
 use crossterm::event::KeyEvent;
@@ -30,11 +31,17 @@ pub(crate) enum ViewAction {
     CopyAndFollow(String),
     OpenAgent(ThreadId),
     OpenLink(String),
+    Dot(crate::dot::MessageAction),
     OpenDocument(FileLink),
 }
 
 impl From<ReaderLink> for ViewAction {
     fn from(link: ReaderLink) -> Self {
+        if let ReaderLink::External(url) = &link
+            && let Some(id) = url.strip_prefix("codex-dot-replies:")
+        {
+            return Self::Dot(crate::dot::MessageAction::Exchange(id.into()));
+        }
         match link {
             ReaderLink::Agent(id) => Self::OpenAgent(id),
             ReaderLink::External(url) => Self::OpenLink(url),
@@ -116,6 +123,7 @@ impl TranscriptView {
             ViewAction::PrimarySelection(_) => SelectionCopy::on_select(
                 /*clipboard*/ false, /*primary*/ true, /*clear_selection*/ false,
             ),
+            ViewAction::Dot(_) => SelectionCopy::EXPLICIT,
             ViewAction::Changed
             | ViewAction::ExitSelectMode
             | ViewAction::Copy(_)
@@ -135,12 +143,17 @@ impl TranscriptView {
     /// Resolve links in the last rendered transcript, sharing geometry with click activation.
     pub(crate) fn reader_link_at(&self, column: u16, row: u16) -> Option<ReaderLink> {
         let (_, link) = self.raw_link_at(ScreenPosition::new(column, row))?;
+        self.reader_destination(link)
+    }
+
+    pub(super) fn reader_destination(&self, link: &TerminalHyperlink) -> Option<ReaderLink> {
         if self.agent_links.is_some()
             && let Some(agent) = link.agent_id()
         {
             return Some(ReaderLink::Agent(agent));
         }
         link.reader_destination(self.document_links)
+            .or_else(|| link.interaction_destination().map(ReaderLink::External))
     }
 
     pub(crate) fn cycle_document_link(
@@ -161,7 +174,7 @@ impl TranscriptView {
             None if forward => 0,
             None => count - 1,
         };
-        let offset = links[index].0.start;
+        let offset = links[index].0.first()?.start;
         let row = layout.row_for_offset(offset);
         if !self
             .visible
@@ -194,17 +207,17 @@ impl TranscriptView {
         let Some(layout) = self.layout(cells, /*index*/ 0) else {
             return;
         };
-        let Some((range, _)) = layout.document_links().into_iter().nth(index) else {
+        let Some((ranges, _)) = layout.document_links().into_iter().nth(index) else {
             return;
         };
-        for (row, visible) in self.visible.iter().enumerate() {
+        for (y, visible) in (self.area.top()..self.area.bottom()).zip(&self.visible) {
             if visible.index == 0 {
-                visible.layout.highlight(
-                    range.clone(),
-                    Rect::new(self.area.x, self.area.y + row as u16, self.area.width, 1),
-                    buf,
-                    visible.row,
-                );
+                let area = Rect::new(self.area.x, y, self.area.width, /*height*/ 1);
+                for range in &ranges {
+                    visible
+                        .layout
+                        .highlight(range.clone(), area, buf, visible.row);
+                }
             }
         }
     }
@@ -248,15 +261,13 @@ impl TranscriptView {
             return false;
         }
         let (code, modifiers) = crate::key_hint::normalize_key_parts(key.code, key.modifiers);
-        if (code == KeyCode::Char(' ') && modifiers == KeyModifiers::CONTROL)
-            || JumpTarget::from_key(key).is_some()
-        {
+        if START_TRANSCRIPT_SELECTION.is_press(key) || JumpTarget::from_key(key).is_some() {
             return true;
         }
         if self.copy_mode.is_some() {
             return true;
         }
-        if self.select_mode.is_some() {
+        if self.is_select_mode() {
             return true;
         }
         if self.selection.is_some() {
@@ -292,7 +303,7 @@ impl TranscriptView {
         if let Some(action) = self.handle_copy_mode_key(key, cells) {
             return Some(action);
         }
-        if self.select_mode.is_some() {
+        if self.is_select_mode() {
             if self.is_search_editing() {
                 let (code, modifiers) =
                     crate::key_hint::normalize_key_parts(key.code, key.modifiers);
@@ -301,6 +312,7 @@ impl TranscriptView {
                     || (code == KeyCode::Char('c') && modifiers == KeyModifiers::CONTROL);
                 if self.handle_search_key(key, cells) {
                     if accepting && self.search.is_reading() {
+                        self.focus_dot_search_result(cells);
                         self.accept_search_into_select_mode(cells);
                     } else if cancelling {
                         self.restore_select_search_origin(cells);
@@ -321,10 +333,18 @@ impl TranscriptView {
             }
             self.end_selection(cells);
         }
-        let (code, modifiers) = crate::key_hint::normalize_key_parts(key.code, key.modifiers);
-        if modifiers == KeyModifiers::CONTROL && code == KeyCode::Char(' ') {
-            self.begin_selection(cells, self.area.x, self.area.y, /*clicks*/ 1);
+        if START_TRANSCRIPT_SELECTION.is_press(key) {
+            self.begin_selection(cells, self.area.x, self.rows_area.y, /*clicks*/ 1);
             if let Some(selection) = &mut self.selection {
+                // The arrow keys extend a half-open source range.
+                // Start at the logical boundary even if the leftmost glyph is RTL.
+                if let Some(first) = self.visible.first()
+                    && first.layout.visual_hit(first.row, /*column*/ 0).is_some()
+                {
+                    let mut anchor = selection.start;
+                    anchor.offset = first.layout.position_at(first.row, /*column*/ 0);
+                    selection.set_keyboard_range(anchor, anchor);
+                }
                 selection.dragging = false;
                 selection.resume_on_empty = false;
             }
@@ -334,6 +354,13 @@ impl TranscriptView {
             return Some(ViewAction::Changed);
         }
         self.handle_scroll_key(key, cells)
+    }
+
+    // Focusing can hide Working and shift rows. The pinned prompt outside the body needs a redraw.
+    pub(crate) fn press_uses_painted_rows(&self, event: MouseEvent, focusing: bool) -> bool {
+        event.kind == MouseEventKind::Down(MouseButton::Left)
+            && (self.aligned_cells.is_some() || focusing && self.history.has_unloaded_history())
+            && self.area.contains((event.column, event.row).into())
     }
 
     pub(crate) fn handle_mouse(
@@ -366,6 +393,7 @@ impl TranscriptView {
                 selection.end,
                 selection.unit(),
                 selection.has_table_scope(),
+                selection.mouse_endpoints,
             )
         });
         let action =
@@ -376,6 +404,7 @@ impl TranscriptView {
                 selection.end,
                 selection.unit(),
                 selection.has_table_scope(),
+                selection.mouse_endpoints,
             )
         });
         if endpoint_changed && before != after {
@@ -393,6 +422,14 @@ impl TranscriptView {
         cells: &[Arc<dyn HistoryCell>],
         mode: MouseMode<'_>,
     ) -> Option<ViewAction> {
+        let is_wheel = matches!(
+            event.kind,
+            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
+        );
+        // A wheel report can arrive before the draw that cancels a lost drag.
+        if is_wheel && crate::tui::mouse_capture_disabled() {
+            self.end_drag();
+        }
         if mode == MouseMode::Interactive
             && let Some(action) = self.handle_follow_control_mouse(event)
         {
@@ -427,8 +464,9 @@ impl TranscriptView {
                 .hyperlinks
                 .iter()
                 .find(|link| link.columns.contains(&column))?
-                .terminal_destination()
-                .map(ViewAction::OpenLink);
+                .interaction_destination()
+                .map(ReaderLink::External)
+                .map(ViewAction::from);
         }
         let inside = self.area.contains(point);
         let dragging = self
@@ -439,11 +477,7 @@ impl TranscriptView {
             return None;
         }
         // Wheel navigation supersedes the last drag position. A real drag event can resume it.
-        if matches!(
-            event.kind,
-            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
-        ) && let Some(selection) = &mut self.selection
-        {
+        if is_wheel && let Some(selection) = &mut self.selection {
             selection.pointer = None;
         }
         match event.kind {
@@ -607,10 +641,7 @@ impl TranscriptView {
         mode: MouseMode<'_>,
     ) -> Option<ViewAction> {
         let was_following = self.is_following();
-        if !self.is_select_mode()
-            && event.modifiers.is_empty()
-            && self.toggle_disclosure_at(cells, event.column, event.row)
-        {
+        if event.modifiers.is_empty() && self.toggle_disclosure_at(cells, event.column, event.row) {
             // Keep the patch anchored for inspection, then follow again when the prompt closes.
             if was_following && let MouseMode::Selection(Some((thread_id, id))) = mode {
                 self.disclosure.resume_after_approval = Some((thread_id, id.to_owned()));
@@ -620,7 +651,7 @@ impl TranscriptView {
         self.disclosure.focused = None;
         let visible = self
             .visible
-            .get(usize::from(event.row.checked_sub(self.area.y)?))?;
+            .get(usize::from(event.row.checked_sub(self.rows_area.y)?))?;
         if mode == MouseMode::Interactive
             && event
                 .modifiers
@@ -629,6 +660,12 @@ impl TranscriptView {
             return self
                 .reader_link_at(event.column, event.row)
                 .map(ViewAction::from);
+        }
+        if self.aligned_cells.is_none() {
+            let saved = self.snapshot();
+            let live = saved.map_or(self.live.as_ref(), |s| s.pinned.get(&EntryKey::Live));
+            let end = saved.map_or(cells.len(), |s| s.cells.len()) + usize::from(live.is_some());
+            (0..end).rfind(|&i| self.entry_key(cells, i) == visible.key)?;
         }
         if event.modifiers == KeyModifiers::SHIFT && self.has_selection_range() {
             self.last_click = None;

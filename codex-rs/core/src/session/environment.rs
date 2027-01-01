@@ -55,11 +55,42 @@ impl ThreadEnvironmentDefaults {
     }
 }
 
+/// The caller decides how to handle attachments whose owner hasn't supplied a policy.
+pub(super) fn environment_has_full_disk_write(
+    environment: &TurnEnvironmentSelection,
+    thread_profile: &PermissionProfile,
+) -> Option<bool> {
+    let (profile, roots) = match &environment.config {
+        EnvironmentConfigState::FromThread => (thread_profile, &environment.workspace_roots),
+        EnvironmentConfigState::Ready(config) => (
+            config.permission_profile.permission_profile(),
+            &config.workspace_roots,
+        ),
+        EnvironmentConfigState::Pending | EnvironmentConfigState::Failed(_) => return None,
+    };
+    Some(
+        profile
+            .clone()
+            .materialize_project_roots_with_path_uris(roots)
+            .file_system_sandbox_policy()
+            .has_full_disk_write_access_for_convention(environment.cwd.infer_path_convention()),
+    )
+}
+
 pub(super) fn validate_environment_configs(
     selections: &[TurnEnvironmentSelection],
     features: &ManagedFeatures,
+    spawn_environment_ids: Option<&[String]>,
 ) -> ConstraintResult<()> {
     for selection in selections {
+        if spawn_environment_ids.is_some_and(|ids| !ids.contains(&selection.environment_id)) {
+            return Err(ConstraintError::InvalidValue {
+                field_name: "environments",
+                candidate: selection.environment_id.clone(),
+                allowed: "environments granted at spawn".to_string(),
+                requirement_source: codex_config::RequirementSource::Unknown,
+            });
+        }
         match &selection.config {
             EnvironmentConfigState::FromThread
             | EnvironmentConfigState::Pending
@@ -194,7 +225,13 @@ impl Session {
         // Normalize a copy so preview leaves compatibility input available for admission.
         let mut updates = updates.clone();
         let sandbox_policy = updates.sandbox_policy.take();
-        let current_file_system = current.file_system_sandbox_policy(current_environments);
+        let current_file_system = if current_environments.len() == 1 {
+            current.file_system_sandbox_policy(current_environments)
+        } else {
+            // Keep workspace denials symbolic so each executor expands them against its own roots.
+            // TODO(anp): Render these denials against each selected environment's workspace roots.
+            current.permission_profile().file_system_sandbox_policy()
+        };
         if let Some(profile) = updates.permission_profile.take() {
             // Infer identity from the requested profile before merging current denials.
             updates.active_permission_profile = updates.active_permission_profile.or_else(|| {
@@ -292,21 +329,9 @@ impl Session {
     }
 
     /// Installs the original owner's first result through this session's usual configuration checks.
-    pub(super) fn follow_inherited_environment_configurations(
-        self: &Arc<Self>,
-        inherited: &TurnEnvironmentSnapshot,
-        selected: &[TurnEnvironmentSelection],
-    ) {
-        for starting in inherited.starting().filter(|starting| {
-            selected.iter().any(|selection| {
-                selection.has_same_workspace(&starting.selection)
-                    && matches!(selection.config, EnvironmentConfigState::Pending)
-            })
-        }) {
-            let Some(configuration) = starting.owner_configuration() else {
-                continue;
-            };
-            let selection = starting.selection.clone();
+    pub(super) fn follow_inherited_environment_configurations(self: &Arc<Self>) {
+        for (selection, configuration) in self.services.turn_environments.inherited_configurations()
+        {
             let session = Arc::downgrade(self);
             let mut status = self.agent_status.subscribe();
             drop(tokio::spawn(async move {
@@ -350,13 +375,20 @@ impl Session {
             environment.has_same_workspace(selection)
                 && (!inherited || matches!(environment.config, EnvironmentConfigState::Pending))
         };
+        let (active, configured) = self
+            .services
+            .turn_environments
+            .configuration_targets(selection, inherited);
         let environments = (
-            current.iter_mut().find(|environment| matches(environment)),
-            future.iter_mut().find(|environment| matches(environment)),
+            current.iter_mut().find(|env| active && matches(env)),
+            future.iter_mut().find(|env| configured && matches(env)),
         );
         // Ignore the parent's result if neither the running turn nor future turns are still
         // waiting for this environment's configuration.
         if inherited && matches!(environments, (None, None)) {
+            self.services
+                .turn_environments
+                .finish_inherited_configuration(selection);
             return Ok(());
         }
         if let Ok(config) = &result {
@@ -421,6 +453,11 @@ impl Session {
             // Invalidate MCP before installed configuration can wake a waiting turn.
             self.mark_mcp_runtime_dirty(McpRefreshReason::CurrentEnvironmentsChanged);
             self.services.turn_environments.update_selections(&current);
+        }
+        if inherited {
+            self.services
+                .turn_environments
+                .finish_inherited_configuration(selection);
         }
         Ok(())
     }

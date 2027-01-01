@@ -31,12 +31,32 @@ fn lifecycle(tag: u32, item: &[u8]) -> Vec<u8> {
     )
 }
 
+fn agent_with_file_environment(location: &[u8]) -> Vec<u8> {
+    message(
+        /*tag*/ 3,
+        &[
+            message(/*tag*/ 2, b"i"),
+            message(/*tag*/ 4, b"\x10\x01"),
+            message(/*tag*/ 6, b"d"),
+            message(/*tag*/ 9, location),
+        ]
+        .concat(),
+    )
+}
+
 #[tokio::test]
-async fn item_lifecycle_keeps_identity_and_timestamps() {
+async fn item_lifecycle_keeps_identity_timestamps_and_file_environment() {
+    let location = [
+        message(/*tag*/ 1, b"remote"),
+        message(/*tag*/ 2, &message(/*tag*/ 1, b"/workspace")),
+        message(/*tag*/ 3, b"/workspace/src"),
+    ]
+    .concat();
+    let agent = agent_with_file_environment(&location);
     let payloads = [
-        lifecycle(/*tag*/ 27, AGENT),
+        lifecycle(/*tag*/ 27, &agent),
         notification(/*tag*/ 32, DELTA),
-        lifecycle(/*tag*/ 31, AGENT),
+        lifecycle(/*tag*/ 31, &agent),
     ];
     let fixture = fixture(response(
         payloads
@@ -55,6 +75,11 @@ async fn item_lifecycle_keeps_identity_and_timestamps() {
             text: "d".into(),
             phase: Some(AgentMessagePhase::FinalAnswer),
             questions: None,
+            file_environment: Some(MessageFileEnvironment {
+                environment_id: String::from("remote"),
+                workspace_roots: vec![String::from("/workspace")],
+                cwd: Some(String::from("/workspace/src")),
+            }),
         },
     };
     let expected = [
@@ -98,7 +123,7 @@ fn user_message_preserves_client_id_and_text() {
 }
 
 #[test]
-fn user_message_preserves_images_spans_and_client_id() {
+fn user_message_preserves_images_spans_mentions_and_client_id() {
     let url = "data:image/png;base64,AA==";
     let label = "[Image #1]";
     let element = [
@@ -112,12 +137,18 @@ fn user_message_preserves_images_spans_and_client_id() {
     ]
     .concat();
     let image_bytes = [vec![0x08, 99], message(/*tag*/ 2, url.as_bytes())].concat();
+    let mention = [
+        message(/*tag*/ 1, b"Example"),
+        message(/*tag*/ 2, b"plugin://plugins~Plugin_example"),
+    ]
+    .concat();
     let content = [
         message(/*tag*/ 1, &message(/*tag*/ 1, &text)),
         message(
             /*tag*/ 1,
             &message(/*tag*/ 2, &message(/*tag*/ 1, &image_bytes)),
         ),
+        message(/*tag*/ 1, &message(/*tag*/ 7, &mention)),
     ]
     .concat();
     let user = message(
@@ -144,6 +175,10 @@ fn user_message_preserves_images_spans_and_client_id() {
             UserMessageInput::Image {
                 image: ImageReference::Url(url.into()),
                 detail: None,
+            },
+            UserMessageInput::Mention {
+                name: "Example".into(),
+                path: "plugin://plugins~Plugin_example".into(),
             },
         ],
     };
@@ -300,8 +335,18 @@ fn agent_messages_keep_questions_with_empty_text() {
                 text: String::new(),
                 phase: None,
                 questions: Some(expected),
+                file_environment: None,
             })
         );
+    }
+}
+
+#[test]
+fn incomplete_file_location_keeps_the_agent_message_readable() {
+    let expected = summary(AGENT).expect("legacy agent message");
+    for partial in [message(/*tag*/ 1, b"remote"), message(/*tag*/ 2, b"")] {
+        let item = agent_with_file_environment(&partial);
+        assert_eq!(summary(&item).as_ref(), Some(&expected));
     }
 }
 
@@ -336,6 +381,9 @@ fn unsupported_and_incomplete_items_stay_opaque() {
         message(/*tag*/ 2, &message(/*tag*/ 3, b"")),         // Future image reference.
         message(/*tag*/ 2, &message(/*tag*/ 1, b"\x08\x01")), // Missing URL.
         message(/*tag*/ 2, &message(/*tag*/ 2, b"")),         // Missing file ID.
+        message(/*tag*/ 7, b"\xff"),                          // Malformed mention payload.
+        message(/*tag*/ 7, &message(/*tag*/ 2, b"plugin://x")), // Missing mention name.
+        message(/*tag*/ 7, &message(/*tag*/ 1, b"Example")),  // Missing mention path.
         message(
             /*tag*/ 1,
             &[
@@ -387,6 +435,7 @@ fn item_decoder_rejects_malformed_items_and_foreign_owners() {
 #[test]
 fn item_summaries_redact_sensitive_fields() {
     let item = ItemSummary::AgentMessage {
+        file_environment: None,
         questions: None,
         id: "secret".into(),
         text: "secret".into(),

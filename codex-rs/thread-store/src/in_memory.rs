@@ -67,6 +67,7 @@ mod tests {
     use codex_protocol::ContextWindowId;
     use codex_protocol::models::BaseInstructions;
     use codex_protocol::protocol::SessionSource;
+    use codex_rollout::RolloutImageMode;
 
     #[tokio::test]
     async fn deletion_cleans_associated_sqlite_and_shared_memory()
@@ -185,6 +186,8 @@ mod tests {
                     multi_agent_version: None,
                     history_mode: ThreadHistoryMode::Legacy,
                     history_base: None,
+                    last_inherited_turn_id: None,
+                    inherited_history_visibility: Default::default(),
                     subagent_history_start_ordinal: None,
                     initial_window_id: ContextWindowId::new_uuid_v7(),
                     runtime_workspace_roots: None,
@@ -192,6 +195,7 @@ mod tests {
                         cwd: None,
                         model_provider: "test-provider".to_string(),
                         memory_mode: ThreadMemoryMode::Enabled,
+                        rollout_image_mode: RolloutImageMode::Inline,
                     },
                 })
                 .await
@@ -364,6 +368,18 @@ mod tests {
         assert_eq!(thread.history_mode, ThreadHistoryMode::Paginated);
         assert!(thread.history.is_none());
 
+        let meta = store
+            .read_session_meta(LoadThreadHistoryParams {
+                thread_id,
+                include_archived: false,
+            })
+            .await
+            .expect("canonical metadata without a legacy history read");
+        assert_eq!(
+            (meta.id, meta.history_mode),
+            (thread_id, ThreadHistoryMode::Paginated)
+        );
+
         let thread = store
             .read_thread_by_rollout_path(ReadThreadByRolloutPathParams {
                 rollout_path,
@@ -466,6 +482,8 @@ mod tests {
             multi_agent_version: None,
             history_mode,
             history_base: None,
+            last_inherited_turn_id: None,
+            inherited_history_visibility: Default::default(),
             subagent_history_start_ordinal: None,
             initial_window_id: ContextWindowId::new_uuid_v7(),
             runtime_workspace_roots: None,
@@ -478,6 +496,7 @@ mod tests {
             cwd: None,
             model_provider: "test-provider".to_string(),
             memory_mode: ThreadMemoryMode::Enabled,
+            rollout_image_mode: RolloutImageMode::Inline,
         }
     }
 
@@ -576,6 +595,16 @@ impl InMemoryThreadStore {
     /// Returns the calls observed by this store.
     pub async fn calls(&self) -> InMemoryThreadStoreCalls {
         self.state.lock().await.calls.clone()
+    }
+
+    /// Returns the parameters used to create `thread_id`.
+    pub async fn created_thread_params(&self, thread_id: ThreadId) -> Option<CreateThreadParams> {
+        self.state
+            .lock()
+            .await
+            .created_threads
+            .get(&thread_id)
+            .cloned()
     }
 
     /// Makes every thread-list page return the same cursor for public API error-path tests.
@@ -934,8 +963,8 @@ impl InMemoryThreadStore {
 }
 
 impl ThreadStore for InMemoryThreadStore {
-    fn model_ids(&self) -> Option<Arc<dyn codex_state::SessionModelIdStore>> {
-        Some(self.model_ids.clone())
+    fn model_ids(&self) -> ThreadStoreResult<Arc<dyn codex_state::SessionModelIdStore>> {
+        Ok(self.model_ids.clone())
     }
 
     fn as_any(&self) -> &dyn std::any::Any {

@@ -95,10 +95,12 @@ def test_schema_refresh_only_updates_python_for_repository_schemas(monkeypatch, 
     runpy.run_path(str(script), run_name="__main__")
 
     assert [args[0] for args, _kwargs in calls] == (
-        ["cargo", "uv"] if mode == "repository" else ["cargo"]
+        ["cargo", sys.executable] if mode == "repository" else ["cargo"]
     )
     assert all(kwargs["check"] for _args, kwargs in calls)
     if mode == "repository":
+        runner = ROOT.parents[1] / "codex-rs/scripts/run_locked_python_tool.py"
+        assert calls[1][0][1] == str(runner)
         assert calls[1][0][-3:] == [
             "generate-types",
             "--schema-dir",
@@ -176,3 +178,16 @@ def test_answer_display_is_read_in_thread_history_and_notifications():
     ).item.root.moderation
     assert moderated.moderated is True
     assert moderated.display is None
+
+
+def test_compact_feature_rows_preserve_stage_and_wire_shape():
+    from openai_codex.generated.v2_all import ExperimentalFeatureListResponse
+
+    feature = {"name": "x", "stage": "stable", "enabled": True, "defaultEnabled": False}
+    full = ExperimentalFeatureListResponse.model_validate({"data": [feature]})
+    payload = {"data": [], "states": [["x", "stable", True, False], feature]}
+    compact = ExperimentalFeatureListResponse.model_validate(payload)
+    assert compact.states is not None
+    row, record = compact.states
+    assert row.root.root[1] is record.root.stage is full.data[0].stage
+    assert compact.model_dump(mode="json", by_alias=True, exclude_unset=True) == payload

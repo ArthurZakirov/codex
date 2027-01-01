@@ -8,8 +8,6 @@ use codex_app_server_daemon::LifecycleCommand as AppServerLifecycleCommand;
 use codex_app_server_daemon::RemoteControlMode as AppServerRemoteControlMode;
 use codex_arg0::Arg0DispatchPaths;
 use codex_arg0::arg0_dispatch_or_else;
-use codex_chatgpt::apply_command::ApplyCommand;
-use codex_chatgpt::apply_command::run_apply_command;
 use codex_cli::cloud_config;
 use codex_cli::read_access_token_from_stdin;
 use codex_cli::read_api_key_from_stdin;
@@ -19,7 +17,6 @@ use codex_cli::run_login_with_api_key;
 use codex_cli::run_login_with_browser;
 use codex_cli::run_login_with_device_code;
 use codex_cli::run_logout;
-use codex_cloud_tasks::Cli as CloudTasksCli;
 use codex_exec::Cli as ExecCli;
 use codex_exec::Command as ExecCommand;
 use codex_exec::ReviewArgs;
@@ -37,12 +34,10 @@ use codex_utils_absolute_path::AbsolutePathBuf;
 use codex_utils_cli::CliConfigOverrides;
 use codex_utils_cli::ProfileV2Name;
 use codex_utils_cli::SharedCliOptions;
-use std::collections::HashSet;
 use std::io::IsTerminal;
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::Arc;
-use supports_color::Stream;
 
 #[cfg(all(
     target_os = "linux",
@@ -110,7 +105,6 @@ use codex_models_manager::manager::RefreshStrategy;
 use codex_protocol::auth::AuthMode;
 use codex_protocol::protocol::AskForApproval;
 use codex_protocol::user_input::UserInput;
-use codex_terminal_detection::TerminalName;
 
 /// Codex CLI
 ///
@@ -190,6 +184,9 @@ enum Subcommand {
     Completion(CompletionCommand),
 
     /// Update Codex to the latest version.
+    ///
+    /// If automatic updates are enabled, this also updates the managed background
+    /// server. Restarting the server may interrupt active or queued work.
     Update,
 
     /// Diagnose local Codex installation, config, auth, and runtime health.
@@ -204,10 +201,6 @@ enum Subcommand {
     /// Execpolicy tooling.
     #[clap(hide = true)]
     Execpolicy(ExecpolicyCommand),
-
-    /// Apply the latest diff produced by Codex agent as a `git apply` to your local working tree.
-    #[clap(visible_alias = "a")]
-    Apply(ApplyCommand),
 
     /// Resume a previous interactive session (picker by default; use --last to continue the most recent).
     Resume(ResumeCommand),
@@ -232,10 +225,6 @@ enum Subcommand {
 
     /// Fork a previous interactive session (picker by default; use --last to fork the most recent).
     Fork(ForkCommand),
-
-    /// [EXPERIMENTAL] Browse tasks from Codex Cloud and apply changes locally.
-    #[clap(name = "cloud", alias = "cloud-tasks")]
-    Cloud(CloudTasksCli),
 
     /// Internal: run the responses API proxy.
     #[clap(hide = true)]
@@ -319,6 +308,9 @@ struct DebugModelsCommand {
 
 #[derive(Debug, Parser)]
 struct ReviewCommand {
+    #[clap(flatten)]
+    conversation: codex_exec::ConversationOptions,
+
     /// Error out when config.toml contains fields that are not recognized by this version of Codex.
     #[arg(long = "strict-config", default_value_t = false)]
     strict_config: bool,
@@ -345,6 +337,9 @@ struct DebugTraceReduceCommand {
 
 #[derive(Debug, Parser)]
 struct AgentsCommand {
+    #[clap(flatten)]
+    cloud: codex_utils_cli::CloudOptions,
+
     /// Run the agents overview with an embedded app server.
     #[arg(long)]
     no_daemon: bool,
@@ -361,6 +356,7 @@ struct AgentsCommand {
 }
 
 #[derive(Debug, Parser)]
+#[command(mut_arg("worktree", |arg| arg.hide(true)))]
 struct ResumeCommand {
     /// Session id (UUID) or session name. UUIDs take precedence if it parses.
     /// If omitted, use --last to pick the most recent recorded session.
@@ -387,6 +383,7 @@ struct ResumeCommand {
 }
 
 #[derive(Debug, Parser)]
+#[command(mut_arg("worktree", |arg| arg.hide(true)))]
 struct SessionArchiveCommand {
     /// Session id (UUID) or session name. UUIDs take precedence if it parses.
     #[arg(value_name = "SESSION")]
@@ -487,7 +484,7 @@ enum SandboxSubcommand {
 #[cfg(target_os = "macos")]
 type HostSandboxArgs = codex_cli::SeatbeltCommand;
 #[cfg(target_os = "linux")]
-type HostSandboxArgs = codex_cli::LandlockCommand;
+type HostSandboxArgs = codex_cli::LinuxSandboxCommand;
 #[cfg(target_os = "windows")]
 type HostSandboxArgs = codex_cli::WindowsCommand;
 
@@ -579,6 +576,9 @@ struct LogoutCommand {
 
 #[derive(Debug, Parser)]
 struct AppServerCommand {
+    #[command(flatten)]
+    server_startup: codex_utils_cli::ServerStartupOptions,
+
     #[command(flatten)]
     startup_config: codex_app_server::StartupConfigArgs,
 
@@ -784,10 +784,7 @@ fn handle_app_exit(
             eprintln!("{warning}");
         }
     } else {
-        let color_enabled = supports_color::on(Stream::Stdout).is_some();
-        for line in exit_info.format_exit_messages(color_enabled) {
-            println!("{line}");
-        }
+        exit_info.print_exit_messages();
     }
     if is_fatal {
         std::io::stdout().flush()?;
@@ -886,9 +883,10 @@ fn resolve_windows_update_command_from_path(
         .ok_or_else(|| anyhow::anyhow!("could not find update command `{command}` on PATH"))
 }
 
-fn run_update_command() -> anyhow::Result<()> {
+async fn run_update_command(root_config_overrides: &CliConfigOverrides) -> anyhow::Result<()> {
     #[cfg(debug_assertions)]
     {
+        let _ = root_config_overrides;
         anyhow::bail!(
             "`codex update` is not available in debug builds. Install a release build of Codex to use this command."
         );
@@ -901,8 +899,55 @@ fn run_update_command() -> anyhow::Result<()> {
                 "Could not detect the Codex installation method. Please update manually: https://developers.openai.com/codex/cli/"
             );
         };
-        run_update_action(action, /*cli_executable*/ None)
+        update_cli_and_daemon(action, root_config_overrides).await
     }
+}
+
+#[cfg(any(not(debug_assertions), all(test, unix)))]
+async fn update_cli_and_daemon(
+    action: UpdateAction,
+    root_config_overrides: &CliConfigOverrides,
+) -> anyhow::Result<()> {
+    use anyhow::Context;
+
+    // A replacement server would inherit this invocation's executor and credentials.
+    let pending = if codex_login::is_workload_identity_selected() {
+        eprintln!(
+            "Skipping the background server update because this shell uses workload identity."
+        );
+        Ok(None)
+    } else if codex_login::read_codex_access_token_from_env().is_some() {
+        eprintln!("Skipping the background server update because CODEX_ACCESS_TOKEN is set.");
+        Ok(None)
+    } else if std::env::var_os(codex_exec_server::CODEX_EXEC_SERVER_URL_ENV_VAR).is_some() {
+        eprintln!("Skipping the background server update because CODEX_EXEC_SERVER_URL is set.");
+        Ok(None)
+    } else {
+        // A standalone CLI update can replace a legacy daemon's pin marker.
+        codex_app_server_daemon::CliUpdate::pending().await
+    };
+    run_update_action(action, /*cli_executable*/ None)?;
+    async {
+        let Some(update) = pending? else {
+            return Ok::<_, anyhow::Error>(());
+        };
+        eprintln!("Updating the background server...");
+        let cli_overrides = root_config_overrides
+            .parse_overrides()
+            .map_err(anyhow::Error::msg)?;
+        let config = ConfigBuilder::default()
+            .without_project_context()
+            .cli_overrides(cli_overrides)
+            .build()
+            .await?;
+        let factory = updater_http_client_factory(Ok(config))?;
+        if let Some(output) = update.run(factory).await? {
+            println!("{}", output.message);
+        }
+        Ok(())
+    }
+    .await
+    .context("CLI update succeeded, but the background server update failed. Run `codex app-server daemon update` or use `/daemon` in Codex to retry. If the server failed to restart, run `codex app-server daemon start`.")
 }
 
 fn run_execpolicycheck(cmd: ExecPolicyCheckCommand) -> anyhow::Result<()> {
@@ -965,11 +1010,11 @@ async fn run_debug_app_server_command(cmd: DebugAppServerCommand) -> anyhow::Res
 
 #[derive(Debug, Default, Parser, Clone)]
 struct FeatureToggles {
-    /// Enable a feature (repeatable). Equivalent to `-c features.<name>=true`.
+    /// Enable a feature (repeatable).
     #[arg(long = "enable", value_name = "FEATURE", action = clap::ArgAction::Append, global = true)]
     enable: Vec<String>,
 
-    /// Disable a feature (repeatable). Equivalent to `-c features.<name>=false`.
+    /// Disable a feature (repeatable).
     #[arg(long = "disable", value_name = "FEATURE", action = clap::ArgAction::Append, global = true)]
     disable: Vec<String>,
 }
@@ -1045,28 +1090,80 @@ fn stage_str(stage: Stage) -> &'static str {
 
 fn main() -> anyhow::Result<()> {
     codex_build_info::initialize!();
+    // arg0_dispatch strips the credential before any helpers or threads start.
+    let resume_token = std::env::var(codex_arg0::TERMINAL_RESUME_TOKEN_ENV).ok();
     let remote_control_disabled = codex_app_server::take_remote_control_disabled_env();
     arg0_dispatch_or_else(move |arg0_paths: Arg0DispatchPaths| async move {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if std::env::args_os().nth(1).as_deref()
+            == Some(std::ffi::OsStr::new("--codex-run-as-sandbox-launcher"))
+        {
+            anyhow::ensure!(
+                std::env::args_os().len() == 2,
+                "--codex-run-as-sandbox-launcher does not accept additional arguments"
+            );
+            return codex_cli::shared_sandbox_launcher::run(arg0_paths.codex_linux_sandbox_exe)
+                .await;
+        }
         // Finish polling the large subcommand dispatcher before polling interactive TUI events.
-        if let Some(tui) = Box::pin(dispatch_cli(arg0_paths, remote_control_disabled)).await? {
+        let dispatch = dispatch_cli(arg0_paths, remote_control_disabled, resume_token);
+        if let Some(tui) = Box::pin(dispatch).await? {
             tui.await?;
         }
         Ok(())
     })
 }
 
+// ProxyCommand needs to send EOF to OpenSSH while it can still read stdin.
+// Dropping tokio::io::stdout() leaves the process-wide pipe open. Give the
+// relay sole ownership of that pipe and send any later stdout to the null device.
+fn ssh_stdout() -> anyhow::Result<tokio::fs::File> {
+    let null = std::fs::File::create(if cfg!(windows) { "NUL" } else { "/dev/null" })?;
+    let stdout = filedescriptor::FileDescriptor::redirect_stdio(
+        &null,
+        filedescriptor::StdioDescriptor::Stdout,
+    )?;
+    Ok(tokio::fs::File::from_std(stdout.as_file()?))
+}
+
 async fn dispatch_cli(
     arg0_paths: Arg0DispatchPaths,
     remote_control_disabled: bool,
+    resume_token: Option<String>,
 ) -> anyhow::Result<Option<impl Future<Output = anyhow::Result<()>>>> {
+    let mut cli = config_override_args::try_parse_from(std::env::args_os())
+        .unwrap_or_else(|error| error.exit());
+    if (cli.interactive.cloud.enabled || cli.interactive.cloud.environment.is_some())
+        && !matches!(
+            cli.subcommand,
+            None | Some(Subcommand::Agents(_) | Subcommand::Resume(_) | Subcommand::Exec(_))
+        )
+    {
+        anyhow::bail!("--cloud supports interactive sessions, agents, resume, and exec");
+    }
+    if let Some(Subcommand::Fork(command)) = &cli.subcommand
+        && (command.config_overrides.0.cloud.enabled
+            || command.config_overrides.0.cloud.environment.is_some())
+    {
+        anyhow::bail!("Cloud does not support fork");
+    }
+    reject_unsupported_worktree_for_subcommand(cli.interactive.shared.worktree, &cli.subcommand)?;
+    let server_validation = if let Some(Subcommand::AppServer(server)) = &cli.subcommand {
+        config_override_args::validate_server_overrides(server, &cli.config_overrides)
+    } else {
+        cli.interactive.shared.override_usage =
+            codex_utils_cli::OverrideUsage::capture(&cli.config_overrides)
+                .map_err(anyhow::Error::msg)?;
+        Ok(())
+    };
+    config_override_args::expand_flags(&mut cli)?;
     let MultitoolCli {
         config_overrides: mut root_config_overrides,
-        feature_toggles,
+        feature_toggles: _,
         remote,
         mut interactive,
         subcommand,
-    } = config_override_args::try_parse_from(std::env::args_os())
-        .unwrap_or_else(|error| error.exit());
+    } = cli;
     // Retain the launch target through TUI exit, even if a launcher changes selection.
     let daemon_cli_executable = arg0_paths
         .codex_self_exe
@@ -1075,10 +1172,6 @@ async fn dispatch_cli(
     interactive.daemon_cli_executable = daemon_cli_executable
         .clone()
         .and_then(|path| AbsolutePathBuf::from_absolute_path(path).ok());
-    reject_unsupported_worktree_for_subcommand(interactive.shared.worktree, &subcommand)?;
-    // Fold --enable/--disable into config overrides so they flow to all subcommands.
-    let toggle_overrides = feature_toggles.to_overrides()?;
-    root_config_overrides.raw_overrides.extend(toggle_overrides);
     let agents_options = match &subcommand {
         Some(Subcommand::Agents(options)) => Some(options),
         _ => None,
@@ -1103,20 +1196,21 @@ async fn dispatch_cli(
         .and_then(|options| options.remote.remote_auth_token_env.clone())
         .or(remote.remote_auth_token_env);
     if let Some(options) = agents_options {
+        let mut cloud = options.cloud.clone();
+        cloud.inherit(interactive.cloud);
+        interactive.cloud = cloud;
         interactive.cwd = options.cwd.clone().or(interactive.cwd.take());
         interactive.no_alt_screen |= options.no_alt_screen;
         interactive.no_daemon |= options.no_daemon;
     }
     let root_strict_config = interactive.strict_config;
-    interactive
-        .shared
-        .take_auto_review_config_overrides(&mut root_config_overrides);
     reject_root_strict_config_for_subcommand(root_strict_config, &subcommand)?;
     if let Some(subcommand) = subcommand.as_ref() {
         profile_v2_for_subcommand(&interactive, subcommand)?;
     }
 
-    let launch_tui = move |interactive, remote, auth_token_env, arg0_paths| async move {
+    let launch_tui = move |mut interactive: TuiCli, remote, auth_token_env, arg0_paths| async move {
+        interactive.configure_terminal_resume(resume_token);
         let exit_info =
             run_interactive_tui(interactive, remote, auth_token_env, arg0_paths).await?;
         handle_app_exit(exit_info, daemon_cli_executable.as_deref())
@@ -1161,7 +1255,7 @@ async fn dispatch_cli(
             )));
         }
         Some(Subcommand::TcpTunnel(args)) if args.token_file.is_some() => {
-            codex_tcp_tunnel::run_ssh_proxy_from_file(args, tokio::io::stdout()).await?;
+            codex_tcp_tunnel::run_ssh_proxy_from_file(args, ssh_stdout()?).await?;
         }
         Some(Subcommand::TcpTunnel(args)) => {
             let config =
@@ -1189,11 +1283,17 @@ async fn dispatch_cli(
                 .run(codex_tcp_tunnel::run_ssh_proxy(
                     args,
                     access_token,
-                    tokio::io::stdout(),
+                    ssh_stdout()?,
                 ))
                 .await??;
         }
         Some(Subcommand::Exec(mut exec_cli)) => {
+            exec_cli.cloud.inherit(interactive.cloud);
+            if exec_cli.cloud.enabled
+                && (interactive.approval_policy.is_some() || interactive.web_search)
+            {
+                anyhow::bail!("--cloud uses server-managed permissions and web search");
+            }
             if let Some(root_endpoint) = &root_remote
                 && let Some(exec_endpoint) = &exec_cli.remote
                 && root_endpoint != exec_endpoint
@@ -1213,9 +1313,14 @@ async fn dispatch_cli(
                 root_config_overrides.clone(),
             );
             // Keep the exec future out of the shared dispatcher's stack frame.
-            Box::pin(codex_exec::run_main(exec_cli, arg0_paths.clone())).await?;
+            if let Err(err) = Box::pin(codex_exec::run_main(exec_cli, arg0_paths.clone())).await {
+                // Dropping the runtime can wait forever for a timed-out filesystem read.
+                let _ = writeln!(std::io::stderr(), "Error: {err:?}");
+                std::process::exit(1);
+            }
         }
         Some(Subcommand::Review(ReviewCommand {
+            conversation,
             strict_config,
             trust,
             args: review_args,
@@ -1230,6 +1335,7 @@ async fn dispatch_cli(
                 .shared
                 .inherit_exec_root_options(&interactive.shared);
             exec_cli.command = Some(ExecCommand::Review(review_args));
+            exec_cli.conversation = conversation;
             exec_cli.trust = trust;
             exec_cli.strict_config = strict_config || root_strict_config;
             prepend_config_flags(
@@ -1263,31 +1369,23 @@ async fn dispatch_cli(
             prepend_config_flags(&mut config_overrides, root_config_overrides.clone());
             match subcommand {
                 PluginSubcommand::Add(args) => {
-                    let overrides = config_overrides
-                        .parse_overrides()
-                        .map_err(anyhow::Error::msg)?;
-                    plugin_cmd::run_plugin_add(overrides, args).await?;
+                    plugin_cmd::run_plugin_add(&config_overrides, args).await?;
                 }
                 PluginSubcommand::List(args) => {
-                    let overrides = config_overrides
-                        .parse_overrides()
-                        .map_err(anyhow::Error::msg)?;
-                    plugin_cmd::run_plugin_list(overrides, args).await?;
+                    plugin_cmd::run_plugin_list(&config_overrides, args).await?;
                 }
                 PluginSubcommand::Marketplace(mut marketplace_cli) => {
                     prepend_config_flags(&mut marketplace_cli.config_overrides, config_overrides);
                     marketplace_cli.run().await?;
                 }
                 PluginSubcommand::Remove(args) => {
-                    let overrides = config_overrides
-                        .parse_overrides()
-                        .map_err(anyhow::Error::msg)?;
-                    plugin_cmd::run_plugin_remove(overrides, args).await?;
+                    plugin_cmd::run_plugin_remove(&config_overrides, args).await?;
                 }
             }
         }
         Some(Subcommand::AppServer(app_server_cli)) => {
             let AppServerCommand {
+                server_startup,
                 startup_config,
                 cloud_skills_snapshot,
                 subcommand,
@@ -1301,28 +1399,38 @@ async fn dispatch_cli(
                 analytics_default_enabled,
                 auth,
             } = app_server_cli;
+            let log_dir_requested = server_startup.log_dir_requested();
             let strict_config = app_server_strict_config || root_strict_config;
+            if subcommand.is_some() {
+                anyhow::ensure!(
+                    server_startup == codex_utils_cli::ServerStartupOptions::default(),
+                    "server startup flags require a direct `codex app-server` launch. For a managed daemon, set these options in config.toml."
+                );
+            }
+            let legacy_option_warnings = server_startup.apply(&mut root_config_overrides);
             reject_strict_config_for_app_server_subcommand(strict_config, subcommand.as_ref())?;
             reject_remote_mode_for_app_server_subcommand(
                 root_remote.as_deref(),
                 root_remote_auth_token_env.as_deref(),
                 subcommand.as_ref(),
             )?;
-            if startup_config.print_startup_config {
+            let loader_overrides = LoaderOverrides::default();
+            if startup_config.print_startup_config || startup_config.startup_oauth {
                 anyhow::ensure!(
                     subcommand.is_none(),
-                    "--print-startup-config cannot run a subcommand"
+                    "startup configuration modes cannot run a subcommand"
                 );
                 codex_app_server::print_startup_config(
                     arg0_paths,
-                    root_config_overrides,
-                    LoaderOverrides::default(),
+                    server_validation.map(|()| root_config_overrides),
+                    loader_overrides,
                     strict_config,
                     startup_config,
                 )
                 .await?;
                 return Ok(None);
             }
+            server_validation.map_err(anyhow::Error::msg)?;
             match subcommand {
                 None => {
                     let transport = if stdio {
@@ -1340,6 +1448,8 @@ async fn dispatch_cli(
                         let _ = codex_app_server_daemon::maintain_stderr_log();
                     }
                     let runtime_options = codex_app_server::AppServerRuntimeOptions {
+                        log_dir_requested,
+                        legacy_option_warnings,
                         cloud_skills_snapshot,
                         code_mode_host_transport: code_mode_host.into(),
                         managed_daemon,
@@ -1361,7 +1471,7 @@ async fn dispatch_cli(
                     let exit = codex_app_server::run_main_with_transport_options(
                         arg0_paths.clone(),
                         root_config_overrides,
-                        LoaderOverrides::default(),
+                        loader_overrides,
                         strict_config,
                         analytics_default_enabled,
                         transport,
@@ -1406,7 +1516,9 @@ async fn dispatch_cli(
                                 continue;
                             }
                             let value = if let Some(table) = value.as_table() {
-                                let Some(enabled) = table.get("enabled") else {
+                                let Some(enabled) =
+                                    table.get(codex_features::feature_toggle_field(name))
+                                else {
                                     continue;
                                 };
                                 enabled
@@ -1778,7 +1890,7 @@ async fn dispatch_cli(
                 root_remote_auth_token_env.as_deref(),
                 "update",
             )?;
-            run_update_command()?;
+            run_update_command(&root_config_overrides).await?;
         }
         Some(Subcommand::Doctor(doctor_cli)) => {
             reject_remote_mode_for_subcommand(
@@ -1793,19 +1905,6 @@ async fn dispatch_cli(
                 &arg0_paths,
             )
             .await?;
-        }
-        Some(Subcommand::Cloud(mut cloud_cli)) => {
-            reject_remote_mode_for_subcommand(
-                root_remote.as_deref(),
-                root_remote_auth_token_env.as_deref(),
-                "cloud",
-            )?;
-            prepend_config_flags(
-                &mut cloud_cli.config_overrides,
-                root_config_overrides.clone(),
-            );
-            codex_cloud_tasks::run_main(cloud_cli, arg0_paths.codex_linux_sandbox_exe.clone())
-                .await?;
         }
         Some(Subcommand::Sandbox(SandboxCommand {
             host: mut sandbox_cli,
@@ -1851,7 +1950,7 @@ async fn dispatch_cli(
             )
             .await?;
             #[cfg(target_os = "linux")]
-            codex_cli::run_command_under_landlock(
+            codex_cli::run_command_under_linux_sandbox(
                 sandbox_cli,
                 arg0_paths.codex_linux_sandbox_exe.clone(),
                 loader_overrides,
@@ -1928,18 +2027,6 @@ async fn dispatch_cli(
                 run_execpolicycheck(cmd)?
             }
         },
-        Some(Subcommand::Apply(mut apply_cli)) => {
-            reject_remote_mode_for_subcommand(
-                root_remote.as_deref(),
-                root_remote_auth_token_env.as_deref(),
-                "apply",
-            )?;
-            prepend_config_flags(
-                &mut apply_cli.config_overrides,
-                root_config_overrides.clone(),
-            );
-            run_apply_command(apply_cli, /*cwd*/ None).await?;
-        }
         Some(Subcommand::ResponsesApiProxy(args)) => {
             reject_remote_mode_for_subcommand(
                 root_remote.as_deref(),
@@ -1978,7 +2065,11 @@ async fn dispatch_cli(
                 let mut rows = Vec::with_capacity(FEATURES.len());
                 let mut name_width = 0;
                 let mut stage_width = 0;
+                let policy = config.features.feature_policy();
                 for def in FEATURES {
+                    if !policy.allows_audience(def.audience) {
+                        continue;
+                    }
                     let name = def.key;
                     let stage = stage_str(def.stage);
                     let enabled = config.features.enabled(def.id);
@@ -2046,6 +2137,11 @@ fn profile_v2_for_subcommand<'a>(
 
 async fn enable_feature_in_config(feature: &str) -> anyhow::Result<()> {
     FeatureToggles::validate_feature(feature)?;
+    if let Some(id) = codex_features::feature_for_key(feature)
+        && !codex_features::FeaturePolicy::default().allows(id)
+    {
+        anyhow::bail!("Cannot enable `features.{feature}` under the current feature policy.");
+    }
     let codex_home = find_codex_home()?;
     ConfigEditsBuilder::new(&codex_home)
         .set_feature_enabled(feature, /*enabled*/ true)
@@ -2207,6 +2303,7 @@ async fn run_debug_prompt_input_command(
     codex_skills_extension::install(&mut extensions, |config: &Config| {
         codex_skills_extension::SkillsExtensionConfig {
             include_instructions: config.include_skill_instructions,
+            catalog_layout: config.skill_catalog_layout,
             catalog_deltas_enabled: config
                 .features
                 .enabled(codex_features::Feature::SkillCatalogDeltas),
@@ -2216,9 +2313,6 @@ async fn run_debug_prompt_input_command(
             max_context_tokens: config.skill_max_context_tokens,
             bundled_skills_enabled: config.bundled_skills_enabled(),
             cloud_skill_enabled: config.cloud_skill_enabled,
-            shadow_selection_enabled: config
-                .features
-                .enabled(codex_features::Feature::SkillSearch),
         }
     });
     let prompt_input = codex_core::build_prompt_input(
@@ -2406,7 +2500,7 @@ fn reject_root_strict_config_for_subcommand(
 /// unsupported subcommands need an explicit post-parse reject path.
 ///
 /// `Some(...)` returns the user-facing command name fragment to embed in the
-/// rejection error, such as `cloud` or `app-server proxy`. `None` means the
+/// rejection error, such as `mcp` or `app-server proxy`. `None` means the
 /// selected command is allowed to inherit root `--strict-config`.
 fn unsupported_subcommand_name_for_strict_config(
     subcommand: &Option<Subcommand>,
@@ -2440,11 +2534,9 @@ fn unsupported_subcommand_name_for_strict_config(
         Some(Subcommand::Logout(_)) => Some("logout"),
         Some(Subcommand::Completion(_)) => Some("completion"),
         Some(Subcommand::Update) => Some("update"),
-        Some(Subcommand::Cloud(_)) => Some("cloud"),
         Some(Subcommand::Sandbox(_)) => Some("sandbox"),
         Some(Subcommand::Debug(_)) => Some("debug"),
         Some(Subcommand::Execpolicy(_)) => Some("execpolicy"),
-        Some(Subcommand::Apply(_)) => Some("apply"),
         Some(Subcommand::ResponsesApiProxy(_)) => Some("responses-api-proxy"),
         Some(Subcommand::Features(_)) => Some("features"),
         Some(Subcommand::TcpTunnel(_)) => Some("tcp-tunnel"),
@@ -2548,21 +2640,18 @@ async fn run_interactive_tui(
         interactive.prompt = Some(prompt.replace("\r\n", "\n").replace('\r', "\n"));
     }
 
-    let terminal_info = codex_terminal_detection::terminal_info();
-    if terminal_info.name == TerminalName::Dumb {
+    if let Some(reason) = codex_tui::interactive_terminal_warning() {
         if !(std::io::stdin().is_terminal() && std::io::stderr().is_terminal()) {
-            return Ok(AppExitInfo::fatal(
-                "TERM is set to \"dumb\". Refusing to start the interactive TUI because no terminal is available for a confirmation prompt (stdin/stderr is not a TTY). Run in a supported terminal or unset TERM.",
-            ));
+            return Ok(AppExitInfo::fatal(format!(
+                "{reason}. Refusing to start the interactive TUI because no terminal is available for a confirmation prompt (stdin/stderr is not a TTY). Run in a supported terminal or unset TERM."
+            )));
         }
 
-        eprintln!(
-            "WARNING: TERM is set to \"dumb\". Codex's interactive TUI may not work in this terminal."
-        );
+        eprintln!("WARNING: {reason}. Codex's interactive TUI may not work in this terminal.");
         if !confirm("Continue anyway? [y/N]: ")? {
-            return Ok(AppExitInfo::fatal(
-                "Refusing to start the interactive TUI because TERM is set to \"dumb\". Run in a supported terminal or unset TERM.",
-            ));
+            return Ok(AppExitInfo::fatal(format!(
+                "Refusing to start the interactive TUI because {reason}. Run in a supported terminal or unset TERM."
+            )));
         }
     }
 
@@ -2581,68 +2670,43 @@ async fn run_interactive_tui(
             return Ok(AppExitInfo::fatal("stdout is not a terminal"));
         }
     }
-    let start_tui = || {
-        codex_tui::run_main(
-            interactive.clone(),
-            arg0_paths.clone(),
-            codex_config::LoaderOverrides::default(),
-            remote_endpoint.clone(),
-        )
-    };
-    run_tui_with_recovery(start_tui, remote_auth_token_env.as_deref()).await
+    // Keep the large TUI future out of the CLI dispatcher's stack frame.
+    let result = Box::pin(codex_tui::run_main(
+        interactive,
+        arg0_paths,
+        codex_config::LoaderOverrides::default(),
+        remote_endpoint,
+    ))
+    .await;
+    finish_tui(result, remote_auth_token_env.as_deref())
 }
 
-async fn run_tui_with_recovery<F, Fut>(
-    mut start_tui: F,
+fn finish_tui(
+    result: std::io::Result<AppExitInfo>,
     remote_auth_token_env: Option<&str>,
-) -> std::io::Result<AppExitInfo>
-where
-    F: FnMut() -> Fut,
-    Fut: std::future::Future<Output = std::io::Result<AppExitInfo>>,
-{
-    let mut attempted_backups = HashSet::new();
-    loop {
-        // Keep the large TUI future out of the CLI dispatcher's stack frame.
-        let err = match Box::pin(start_tui()).await {
-            Ok(mut exit_info) => {
-                if let Some(disconnect) = &mut exit_info.disconnect_info
-                    && let Some(env_var) = remote_auth_token_env
-                {
-                    disconnect
-                        .command
-                        .extend(["--remote-auth-token-env".to_string(), env_var.to_string()]);
-                }
-                return Ok(exit_info);
-            }
-            Err(err) => err,
-        };
-        let Some(startup_error) = local_state_db::startup_error(&err) else {
-            return Err(err);
-        };
-        if local_state_db::is_locked(startup_error.detail()) {
-            local_state_db::print_locked_guidance(startup_error);
-            return Ok(AppExitInfo::fatal(startup_error.to_string()));
-        }
-        if !local_state_db::is_auto_backup_recoverable(startup_error) {
-            local_state_db::print_diagnostic_guidance(startup_error);
-            return Ok(AppExitInfo::fatal(startup_error.to_string()));
-        }
-        if !attempted_backups.insert(startup_error.database_path().to_path_buf()) {
-            local_state_db::print_diagnostic_guidance(startup_error);
-            return Ok(AppExitInfo::fatal(startup_error.to_string()));
-        }
-
-        local_state_db::print_auto_backup_start(startup_error);
-        match local_state_db::backup_files_for_fresh_start(startup_error).await {
-            Ok(backups) => local_state_db::confirm_fresh_start_rebuild(startup_error, &backups)?,
-            Err(backup_err) => {
+) -> std::io::Result<AppExitInfo> {
+    let mut exit_info = match result {
+        Ok(exit_info) => exit_info,
+        Err(err) => {
+            let Some(startup_error) = local_state_db::startup_error(&err) else {
+                return Err(err);
+            };
+            if local_state_db::is_locked(startup_error.detail()) {
+                local_state_db::print_locked_guidance(startup_error);
+            } else {
                 local_state_db::print_diagnostic_guidance(startup_error);
-                return Ok(AppExitInfo::fatal(format!(
-                    "failed to move damaged Codex local database files into a backup folder automatically: {backup_err}"
-                )));
             }
+            return Ok(AppExitInfo::fatal(startup_error.to_string()));
         }
+    };
+    if let Some(disconnect) = &mut exit_info.disconnect_info
+        && let Some(env_var) = remote_auth_token_env
+    {
+        disconnect
+            .command
+            .extend(["--remote-auth-token-env".to_string(), env_var.to_string()]);
     }
+    Ok(exit_info)
 }
 
 fn is_remote_auth_usage_error(err: &std::io::Error) -> bool {
@@ -2685,11 +2749,8 @@ fn finalize_resume_interactive(
     interactive.resume_show_all = show_all;
     interactive.resume_include_non_interactive = include_non_interactive;
 
-    // Merge resume-scoped flags and overrides with highest precedence.
-    merge_interactive_cli_flags(&mut interactive, resume_cli);
-
-    // Propagate any root-level config overrides (e.g. `-c key=value`).
     prepend_config_flags(&mut interactive.config_overrides, root_config_overrides);
+    merge_interactive_cli_flags(&mut interactive, resume_cli);
 
     interactive
 }
@@ -2718,11 +2779,8 @@ fn finalize_fork_interactive(
     interactive.fork_session_id = fork_session_id;
     interactive.fork_show_all = show_all;
 
-    // Merge fork-scoped flags and overrides with highest precedence.
-    merge_interactive_cli_flags(&mut interactive, fork_cli);
-
-    // Propagate any root-level config overrides (e.g. `-c key=value`).
     prepend_config_flags(&mut interactive.config_overrides, root_config_overrides);
+    merge_interactive_cli_flags(&mut interactive, fork_cli);
 
     interactive
 }
@@ -2752,8 +2810,33 @@ fn finalize_session_archive_interactive(
 /// Merge flags provided to runtime wrapper commands so they take precedence over any root-level
 /// flags. Only overrides fields explicitly set on the subcommand-scoped CLI. Also appends
 /// `-c key=value` overrides with highest precedence.
-fn merge_interactive_cli_flags(interactive: &mut TuiCli, subcommand_cli: TuiCli) {
+fn merge_interactive_cli_flags(interactive: &mut TuiCli, mut subcommand_cli: TuiCli) {
+    // Extract the preset before merging launch flags so it cannot erase root permissions
+    // or force an embedded server. Keep its position relative to explicit -c overrides.
+    if interactive.auto_review || subcommand_cli.auto_review {
+        let overrides_root_permissions = subcommand_cli.auto_review;
+        let mut config = interactive.config_overrides.clone();
+        interactive
+            .shared
+            .take_auto_review_config_overrides(&mut config);
+        config.raw_overrides.extend(
+            subcommand_cli
+                .config_overrides
+                .raw_overrides
+                .iter()
+                .cloned(),
+        );
+        subcommand_cli
+            .shared
+            .take_auto_review_config_overrides(&mut config);
+        interactive.initial_approval_preset = Some(codex_tui::InitialApprovalPreset {
+            config,
+            overrides_root_permissions,
+        });
+    }
+
     let TuiCli {
+        mut cloud,
         shared,
         strict_config,
         approval_policy,
@@ -2761,19 +2844,15 @@ fn merge_interactive_cli_flags(interactive: &mut TuiCli, subcommand_cli: TuiCli)
         no_alt_screen,
         no_daemon,
         prompt,
-        mut config_overrides,
+        config_overrides,
         ..
     } = subcommand_cli;
-    let subcommand_auto_review = shared.auto_review;
+    cloud.inherit(std::mem::take(&mut interactive.cloud));
+    interactive.cloud = cloud;
     interactive
         .shared
         .apply_subcommand_overrides(shared.into_inner());
-    interactive
-        .shared
-        .take_auto_review_config_overrides(&mut config_overrides);
-    if subcommand_auto_review {
-        interactive.approval_policy = None;
-    } else if let Some(approval) = approval_policy {
+    if let Some(approval) = approval_policy {
         interactive.approval_policy = Some(approval);
     }
     if web_search {
@@ -2948,16 +3027,12 @@ enabled = true
     fn finalize_resume_from_args(args: &[&str]) -> TuiCli {
         let cli = MultitoolCli::try_parse_from(args).expect("parse");
         let MultitoolCli {
-            mut interactive,
-            config_overrides: mut root_overrides,
+            interactive,
+            config_overrides: root_overrides,
             subcommand,
             feature_toggles: _,
             remote: _,
         } = cli;
-        interactive
-            .shared
-            .take_auto_review_config_overrides(&mut root_overrides);
-
         let Subcommand::Resume(ResumeCommand {
             session_id,
             last,
@@ -2985,16 +3060,12 @@ enabled = true
     fn finalize_fork_from_args(args: &[&str]) -> TuiCli {
         let cli = MultitoolCli::try_parse_from(args).expect("parse");
         let MultitoolCli {
-            mut interactive,
-            config_overrides: mut root_overrides,
+            interactive,
+            config_overrides: root_overrides,
             subcommand,
             feature_toggles: _,
             remote: _,
         } = cli;
-        interactive
-            .shared
-            .take_auto_review_config_overrides(&mut root_overrides);
-
         let Subcommand::Fork(ForkCommand {
             session_id,
             last,
@@ -3284,11 +3355,15 @@ enabled = true
     }
 
     #[test]
-    fn not_so_yolo_alias_is_hidden_from_help() {
-        for args in [&["codex", "--help"][..], &["codex", "exec", "--help"][..]] {
+    fn approve_for_me_help_explains_interactive_scope_and_hides_alias() {
+        for (args, interactive) in [
+            (&["codex", "--help"][..], true),
+            (&["codex", "exec", "--help"][..], false),
+        ] {
             let help = help_from_args(args);
-
             assert!(!help.contains("--not-so-yolo"), "{help}");
+            assert_eq!(help.contains("initial conversation"), interactive, "{help}");
+            assert_eq!(help.contains("codex agents"), interactive, "{help}");
         }
     }
 
@@ -3366,8 +3441,11 @@ enabled = true
             interactive.approval_policy,
             Some(codex_utils_cli::ApprovalModeCliArg::Never)
         );
+        assert!(interactive.config_overrides.raw_overrides.is_empty());
+        let preset = interactive.initial_approval_preset.unwrap();
+        assert!(!preset.overrides_root_permissions);
         assert_eq!(
-            interactive.config_overrides.raw_overrides,
+            preset.config.raw_overrides,
             vec![
                 r#"approvals_reviewer="auto_review""#.to_string(),
                 r#"approval_policy="on-request""#.to_string(),
@@ -3377,24 +3455,36 @@ enabled = true
     }
 
     #[test]
-    fn later_approve_for_me_overrides_root_tui_approval_policy() {
-        let interactive = finalize_resume_from_args(&[
-            "codex",
-            "--ask-for-approval",
-            "never",
-            "resume",
-            "--approve-for-me",
-        ]);
-
-        assert!(interactive.approval_policy.is_none());
-        assert_eq!(
-            interactive.config_overrides.raw_overrides,
-            vec![
-                r#"approvals_reviewer="auto_review""#.to_string(),
-                r#"approval_policy="on-request""#.to_string(),
-                r#"sandbox_mode="workspace-write""#.to_string(),
-            ]
-        );
+    fn approve_for_me_preserves_root_permissions_for_later_sessions() {
+        for (command, finalize) in [
+            ("resume", finalize_resume_from_args as fn(&[&str]) -> TuiCli),
+            ("fork", finalize_fork_from_args as fn(&[&str]) -> TuiCli),
+        ] {
+            let interactive = finalize(&[
+                "codex",
+                "--ask-for-approval",
+                "never",
+                "--sandbox",
+                "read-only",
+                command,
+                "--approve-for-me",
+            ]);
+            assert_matches!(
+                interactive.approval_policy,
+                Some(codex_utils_cli::ApprovalModeCliArg::Never)
+            );
+            assert_matches!(
+                interactive.sandbox_mode,
+                Some(codex_utils_cli::SandboxModeCliArg::ReadOnly)
+            );
+            assert!(interactive.config_overrides.raw_overrides.is_empty());
+            assert!(
+                interactive
+                    .initial_approval_preset
+                    .unwrap()
+                    .overrides_root_permissions
+            );
+        }
     }
 
     #[test]
@@ -3647,6 +3737,17 @@ enabled = true
     }
 
     #[test]
+    fn sandbox_runs_launcher_executable() {
+        let cli = MultitoolCli::try_parse_from(["codex", "sandbox", "launcher", "--help"])
+            .expect("parse sandbox executable");
+        let Some(Subcommand::Sandbox(command)) = cli.subcommand else {
+            panic!("expected sandbox command");
+        };
+        assert!(command.subcommand.is_none());
+        assert_eq!(command.host.command, vec!["launcher", "--help"]);
+    }
+
+    #[test]
     fn sandbox_uninstall_respects_command_separator() {
         let cli = MultitoolCli::try_parse_from(["codex", "sandbox", "uninstall"]).expect("parse");
         assert!(matches!(
@@ -3807,50 +3908,32 @@ enabled = true
                 thread_id,
                 thread_name: thread_name.map(str::to_string),
             }),
-            archive_warnings: Vec::new(),
-            disconnect_info: None,
-            update_action: None,
-            exit_reason: ExitReason::UserRequested,
+            ..Default::default()
         }
     }
 
     #[test]
     fn format_exit_messages_skips_zero_usage() {
-        let exit_info = AppExitInfo {
-            token_usage: TokenUsage::default(),
-            thread_id: None,
-            resume_hint: None,
-            archive_warnings: Vec::new(),
-            disconnect_info: None,
-            update_action: None,
-            exit_reason: ExitReason::UserRequested,
-        };
+        let exit_info = AppExitInfo::default();
         let lines = exit_info.format_exit_messages(/*color_enabled*/ false);
         assert!(lines.is_empty());
     }
 
-    #[tokio::test]
-    async fn format_exit_messages_preserves_auth_env_through_tui_runner() {
-        let exit_info = run_tui_with_recovery(
-            || async {
-                let mut exit_info = sample_exit_info(
-                    Some("123e4567-e89b-12d3-a456-426614174000"),
-                    /*thread_name*/ None,
-                );
-                exit_info.disconnect_info = Some(codex_tui::DisconnectInfo {
-                    command: vec![
-                        "codex".to_string(),
-                        "--remote".to_string(),
-                        "wss://example.com:443/".to_string(),
-                    ],
-                    stop_hint: "press ctrl + x".to_string(),
-                });
-                Ok(exit_info)
-            },
-            Some("CODEX_REMOTE_TOKEN"),
-        )
-        .await
-        .unwrap();
+    #[test]
+    fn format_exit_messages_preserves_auth_env_through_tui_runner() {
+        let mut exit_info = sample_exit_info(
+            Some("123e4567-e89b-12d3-a456-426614174000"),
+            /*thread_name*/ None,
+        );
+        exit_info.disconnect_info = Some(codex_tui::DisconnectInfo {
+            command: vec![
+                "codex".to_string(),
+                "--remote".to_string(),
+                "wss://example.com:443/".to_string(),
+            ],
+            stop_hint: Some("press ctrl + x".to_string()),
+        });
+        let exit_info = finish_tui(Ok(exit_info), Some("CODEX_REMOTE_TOKEN")).unwrap();
         assert_eq!(
             exit_info.format_exit_messages(/*color_enabled*/ false),
             vec![
@@ -3878,13 +3961,9 @@ enabled = true
     #[test]
     fn format_exit_messages_includes_session_id_for_fatal_exit_without_resume_hint() {
         let exit_info = AppExitInfo {
-            token_usage: TokenUsage::default(),
             thread_id: Some(ThreadId::from_string("123e4567-e89b-12d3-a456-426614174000").unwrap()),
-            resume_hint: None,
-            archive_warnings: Vec::new(),
-            disconnect_info: None,
-            update_action: None,
             exit_reason: ExitReason::Fatal("boom".to_string()),
+            ..Default::default()
         };
         let lines = exit_info.format_exit_messages(/*color_enabled*/ false);
         assert_eq!(
@@ -3955,7 +4034,7 @@ enabled = true
         Token usage: total=2 input=0 output=2
         To continue this session, run:
           codex resume 123e4567-e89b-12d3-a456-426614174000
-        Or run codex resume and select my-thread.
+        Or run codex resume --all and select my-thread.
         ");
     }
 
@@ -3972,7 +4051,7 @@ enabled = true
                 "Token usage: total=2 input=0 output=2",
                 "To continue this session, run:",
                 "  \u{1b}[36mcodex resume 123e4567-e89b-12d3-a456-426614174000\u{1b}[39m",
-                "Or run \u{1b}[36mcodex resume\u{1b}[39m and select \u{1b}[36mmy-thread\u{1b}[39m.",
+                "Or run \u{1b}[36mcodex resume --all\u{1b}[39m and select \u{1b}[36mmy-thread\u{1b}[39m.",
             ]
         );
     }

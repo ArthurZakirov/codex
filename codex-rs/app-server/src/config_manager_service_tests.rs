@@ -710,6 +710,50 @@ personality = true
 }
 
 #[tokio::test]
+async fn search_mcp_preference_uses_effective_thread_settings() -> Result<()> {
+    use serde_json::json;
+
+    let tmp = tempdir()?;
+    let manager = ConfigManager::without_managed_config_for_tests(tmp.path().to_path_buf());
+    std::fs::write(
+        tmp.path().join(CONFIG_TOML_FILE),
+        r#"
+tools.web_search.allowed_domains = ["example.org"]
+openai_base_url = "https://example.org"
+chatgpt_base_url = "https://chatgpt.com/backend-api"
+mcp_servers.codex_apps.url = "https://example.org/mcp"
+"#,
+    )?;
+
+    for (setting, value, expected) in [
+        ("web_search", json!("cached"), true),
+        ("web_search", json!("indexed"), true),
+        ("web_search", json!("disabled"), false),
+        ("mcp_servers.codex_apps.enabled", json!(false), true),
+        ("chatgpt_base_url", json!("https://example.org"), false),
+        ("tools.web_search.location.city", json!("Paris"), false),
+        ("tools.web_search.context_size", json!("high"), false),
+        (
+            "apps.connector_openai_search_service.tools.web_run.enabled",
+            json!(false),
+            false,
+        ),
+    ] {
+        let config = manager
+            .load_with_overrides(
+                Some([(setting.to_string(), value)].into_iter().collect()),
+                codex_core::config::ConfigOverrides {
+                    use_search_mcp: Some(true),
+                    ..Default::default()
+                },
+            )
+            .await?;
+        assert_eq!(config.use_search_mcp, Some(expected), "{setting}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn psp_feature_configures_first_party_routing() -> Result<()> {
     let tmp = tempdir()?;
     let service = ConfigManager::new_for_tests(
@@ -941,6 +985,7 @@ async fn write_value_supports_nested_app_paths() -> Result<()> {
     let read = service
         .read(ConfigReadParams {
             include_layers: false,
+            exclude_origins: None,
             cwd: None,
         })
         .await
@@ -998,6 +1043,7 @@ async fn write_value_supports_custom_mcp_server_default_tool_approval_mode() -> 
     let read = service
         .read(ConfigReadParams {
             include_layers: false,
+            exclude_origins: None,
             cwd: None,
         })
         .await
@@ -1036,6 +1082,7 @@ async fn read_includes_origins_and_layers() {
     let response = service
         .read(ConfigReadParams {
             include_layers: true,
+            exclude_origins: None,
             cwd: None,
         })
         .await
@@ -1166,6 +1213,7 @@ async fn write_value_reports_override() {
     let read_after = service
         .read(ConfigReadParams {
             include_layers: true,
+            exclude_origins: None,
             cwd: None,
         })
         .await
@@ -1848,6 +1896,100 @@ fast_mode = true
 }
 
 #[tokio::test]
+async fn batch_write_with_stale_feature_requirement() -> Result<()> {
+    let tmp = tempdir()?;
+    let path = tmp.path().join(CONFIG_TOML_FILE);
+    std::fs::write(
+        &path,
+        "experimental_use_unified_exec_tool = false\n[features]\nin_app_updates = false\n",
+    )?;
+    let service = ConfigManager::new_for_tests(
+        tmp.path().to_path_buf(),
+        vec![],
+        LoaderOverrides::without_managed_config_for_tests(),
+        CloudConfigBundleFixture::loader_with_enterprise_requirement(
+            "[features]\nin_app_updates = true\nunified_exec = true\n",
+        ),
+    );
+    let edit = |key: &str, value| ApiConfigEdit {
+        key_path: key.into(),
+        value,
+        merge_strategy: MergeStrategy::Upsert,
+    };
+    let batch = |edits| ConfigBatchWriteParams {
+        edits,
+        file_path: None,
+        expected_version: None,
+        reload_user_config: false,
+    };
+
+    service
+        .batch_write(batch(vec![
+            edit("model", "test-model".into()),
+            edit("model_reasoning_effort", "high".into()),
+            edit("hide_agent_reasoning", true.into()),
+            edit("desktop.appearanceTheme", "dark".into()),
+            edit("desktop.selected-avatar-id", "codex".into()),
+            edit("plugins.sample@catalog.enabled", true.into()),
+            edit("projects.\"/tmp/sample\".trust_level", "trusted".into()),
+            edit("features", serde_json::json!({ "view_image": true })),
+        ]))
+        .await?;
+    let saved = std::fs::read_to_string(&path)?;
+    assert_eq!(
+        toml::from_str::<TomlValue>(&saved)?,
+        toml::from_str::<TomlValue>(
+            r#"
+model = "test-model"
+model_reasoning_effort = "high"
+hide_agent_reasoning = true
+experimental_use_unified_exec_tool = false
+[desktop]
+appearanceTheme = "dark"
+selected-avatar-id = "codex"
+[plugins."sample@catalog"]
+enabled = true
+[projects."/tmp/sample"]
+trust_level = "trusted"
+[features]
+in_app_updates = false
+view_image = true
+"#
+        )?,
+    );
+    assert!(
+        service
+            .load_latest_config(/*fallback_cwd*/ None)
+            .await?
+            .features
+            .enabled(codex_features::Feature::InAppUpdates)
+    );
+
+    // Even a no-op rewrite of the stale value must reject the entire batch.
+    for forbidden in [
+        edit("features.in_app_updates", false.into()),
+        edit("experimental_use_unified_exec_tool", false.into()),
+        edit("features.unified_exec", false.into()),
+        ApiConfigEdit {
+            merge_strategy: MergeStrategy::Replace,
+            ..edit("features", serde_json::json!({ "in_app_updates": false }))
+        },
+        edit("features", serde_json::json!({ "in_app_updates": false })),
+    ] {
+        let err = service
+            .batch_write(batch(vec![edit("model", "rejected".into()), forbidden]))
+            .await
+            .expect_err("explicit conflict");
+        assert_eq!(
+            err.write_error_code(),
+            Some(ConfigWriteErrorCode::ConfigValidationError)
+        );
+        assert_eq!(std::fs::read_to_string(&path)?, saved);
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn write_value_rejects_exact_managed_requirement() {
     let tmp = tempdir().expect("tempdir");
     let path = tmp.path().join(CONFIG_TOML_FILE);
@@ -1901,6 +2043,7 @@ exporter = "none"
 trace_exporter = "none"
 metrics_exporter = "none"
 span_attributes = { "service.name" = "managed-service" }
+resource_attributes = { "deployment.team.name" = "platform" }
 tracestate = { managed = { tenant = "enterprise" }, empty = {} }"#,
         ),
     );
@@ -1913,6 +2056,9 @@ tracestate = { managed = { tenant = "enterprise" }, empty = {} }"#,
         ("otel.trace_exporter.otlp-grpc.endpoint", true),
         ("otel.metrics_exporter.otlp-http.headers", true),
         ("otel.span_attributes.\"service.name\"", true),
+        ("otel.resource_attributes", true),
+        ("otel.resource_attributes.\"deployment.team.name\"", true),
+        ("otel.resource_attributes.\"deployment.region\"", false),
         ("otel.tracestate.managed.tenant", true),
         ("otel.environment", false),
         ("otel.tool_result.max_bytes", true),
@@ -1981,6 +2127,7 @@ enabled = false
         let response = service
             .read(ConfigReadParams {
                 include_layers: false,
+                exclude_origins: None,
                 cwd: None,
             })
             .await
@@ -2018,6 +2165,7 @@ log_user_prompt = true
 environment = "user"
 exporter = "statsig"
 span_attributes = { "service.name" = "user-service", "service.version" = "user-version" }
+resource_attributes = { "deployment.team.name" = "user-team", "deployment.region" = "us" }
 tracestate = { managed = { tenant = "user-tenant", region = "us" }, local = { tenant = "preserved" }, empty = { tenant = "also-preserved" } }"#,
     )
     .expect("write user config");
@@ -2030,12 +2178,14 @@ tracestate = { managed = { tenant = "user-tenant", region = "us" }, local = { te
 log_user_prompt = false
 exporter = "none"
 span_attributes = { "service.name" = "managed-service" }
+resource_attributes = { "deployment.team.name" = "platform" }
 tracestate = { managed = { tenant = "enterprise" }, empty = {} }"#,
         ),
     );
     let response = service
         .read(ConfigReadParams {
             include_layers: false,
+            exclude_origins: None,
             cwd: None,
         })
         .await
@@ -2063,6 +2213,7 @@ tracestate = { managed = { tenant = "enterprise" }, empty = {} }"#,
                 "service.name": "managed-service",
                 "service.version": "user-version",
             },
+            "resource_attributes": { "deployment.team.name": "platform", "deployment.region": "us" },
             "tracestate": {
                 "managed": { "tenant": "enterprise", "region": "us" },
                 "local": { "tenant": "preserved" },
@@ -2074,6 +2225,8 @@ tracestate = { managed = { tenant = "enterprise" }, empty = {} }"#,
         ("otel.log_user_prompt", false),
         ("otel.exporter", false),
         ("otel.span_attributes.service.name", false),
+        ("otel.resource_attributes.deployment.team.name", false),
+        ("otel.resource_attributes.deployment.region", true),
         ("otel.tracestate.managed.tenant", false),
         ("otel.tracestate.managed.region", true),
         ("otel.environment", true),
@@ -2110,6 +2263,7 @@ tool_result = { max_bytes = 4096 }"#,
     let response = service
         .read(ConfigReadParams {
             include_layers: false,
+            exclude_origins: None,
             cwd: None,
         })
         .await
@@ -2139,6 +2293,7 @@ environment = "user""#,
     let response = service
         .read(ConfigReadParams {
             include_layers: false,
+            exclude_origins: None,
             cwd: None,
         })
         .await
@@ -2163,6 +2318,7 @@ async fn read_materializes_default_allow_login_shell() {
     let response = service
         .read(ConfigReadParams {
             include_layers: false,
+            exclude_origins: None,
             cwd: None,
         })
         .await
@@ -2235,6 +2391,7 @@ async fn read_reports_managed_overrides_user_and_session_flags() {
     let response = service
         .read(ConfigReadParams {
             include_layers: true,
+            exclude_origins: None,
             cwd: None,
         })
         .await
@@ -2443,6 +2600,7 @@ span_attributes = { "service.name" = "managed-service" }"#,
     let read = service
         .read(ConfigReadParams {
             include_layers: true,
+            exclude_origins: None,
             cwd: None,
         })
         .await
@@ -2483,21 +2641,25 @@ span_attributes = { "service.name" = "managed-service" }"#,
     );
 }
 
-/// Legacy managed feature toggles own their normalized enabled origin and override metadata.
+/// Managed booleans override only the corresponding toggle in a feature table.
+#[test_case::test_case("features.multi_agent_v2.enabled"; "multi-agent toggle")]
+#[test_case::test_case("features.send_message_to_user_async"; "async message shorthand")]
 #[tokio::test]
-async fn multi_agent_v2_boolean_layer_owns_enabled_origin_and_overrides() {
+async fn managed_feature_boolean_owns_toggle_origin_and_overrides(key_path: &str) {
     let tmp = tempdir().expect("tempdir");
     let user_path = tmp.path().join(CONFIG_TOML_FILE);
     std::fs::write(
         &user_path,
-        "[features.multi_agent_v2]\nenabled = true\nsubagent_usage_hint_text = \"keep\"\n\n[features.network_proxy]\nenabled = true\ncredential_broker = true\n",
+        "[features.multi_agent_v2]\nenabled = true\nsubagent_usage_hint_text = \"keep\"\n\n\
+         [features.network_proxy]\nenabled = true\ncredential_broker = true\n\n\
+         [features.send_message_to_user_async]\nroot_agent = false\nsubagents = true\n",
     )
     .expect("user config");
 
     let managed_path = tmp.path().join("managed_config.toml");
     std::fs::write(
         &managed_path,
-        "[features]\nmulti_agent_v2 = false\nnetwork_proxy = false\n",
+        "[features]\nmulti_agent_v2 = false\nnetwork_proxy = false\nsend_message_to_user_async = false\n",
     )
     .expect("managed config");
     let managed_file = AbsolutePathBuf::try_from(managed_path.clone()).expect("managed file");
@@ -2511,6 +2673,7 @@ async fn multi_agent_v2_boolean_layer_owns_enabled_origin_and_overrides() {
     let read = service
         .read(ConfigReadParams {
             include_layers: false,
+            exclude_origins: None,
             cwd: None,
         })
         .await
@@ -2519,6 +2682,8 @@ async fn multi_agent_v2_boolean_layer_owns_enabled_origin_and_overrides() {
         "features.multi_agent_v2.enabled",
         "features.network_proxy",
         "features.network_proxy.enabled",
+        "features.send_message_to_user_async",
+        "features.send_message_to_user_async.root_agent",
     ] {
         assert_eq!(
             read.origins.get(path).expect("managed feature origin").name,
@@ -2531,7 +2696,7 @@ async fn multi_agent_v2_boolean_layer_owns_enabled_origin_and_overrides() {
     let result = service
         .write_value(ConfigValueWriteParams {
             file_path: Some(user_path.display().to_string()),
-            key_path: "features.multi_agent_v2.enabled".to_string(),
+            key_path: key_path.to_string(),
             value: serde_json::json!(true),
             merge_strategy: MergeStrategy::Upsert,
             expected_version: None,
@@ -2978,6 +3143,7 @@ custom = true
         service
             .read(ConfigReadParams {
                 include_layers: false,
+                exclude_origins: None,
                 cwd: None,
             })
             .await?;
@@ -3020,6 +3186,7 @@ async fn clear_shell_environment_filter_ignores_ascii_case() -> Result<()> {
     service
         .read(ConfigReadParams {
             include_layers: false,
+            exclude_origins: None,
             cwd: None,
         })
         .await?;
@@ -3093,6 +3260,7 @@ set = { KEEP = "1", OTHER = "2", GH_HOST = "github.stale.example" } # keep this 
     service
         .read(ConfigReadParams {
             include_layers: false,
+            exclude_origins: None,
             cwd: None,
         })
         .await?;
@@ -3148,6 +3316,7 @@ set = { KEEP = "1", OTHER = "2" } # keep this inline table
     service
         .read(ConfigReadParams {
             include_layers: false,
+            exclude_origins: None,
             cwd: None,
         })
         .await?;
@@ -3279,6 +3448,7 @@ exclude = ["AWS_*"]
         service
             .read(ConfigReadParams {
                 include_layers: false,
+                exclude_origins: None,
                 cwd: None,
             })
             .await?;
@@ -3409,6 +3579,7 @@ async fn cloud_desktop_storage_requirements_control_reads_and_writes() {
     let response = service
         .read(ConfigReadParams {
             include_layers: false,
+            exclude_origins: None,
             cwd: None,
         })
         .await

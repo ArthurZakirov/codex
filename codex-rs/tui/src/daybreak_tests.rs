@@ -6,6 +6,7 @@ use pretty_assertions::assert_eq;
 fn turn_program_uses_catalog_and_preserves_legacy_models() {
     let mut model = crate::test_support::TEST_MODEL_PRESETS[0].clone();
     model.available_access_programs = Some(ModelAccessPrograms {
+        daybreak_availability: Default::default(),
         cyber: vec![
             CyberAccessProgram::Standard,
             CyberAccessProgram::DaybreakBlue,
@@ -45,7 +46,10 @@ fn turn_program_uses_catalog_and_preserves_legacy_models() {
         (Some(vec![]), false),
         (Some(vec![CyberAccessProgram::Standard]), true),
     ] {
-        model.available_access_programs = programs.map(|cyber| ModelAccessPrograms { cyber });
+        model.available_access_programs = programs.map(|cyber| ModelAccessPrograms {
+            cyber,
+            daybreak_availability: Default::default(),
+        });
         let result = program_for_turn(
             std::slice::from_ref(&model),
             &model.model,
@@ -64,6 +68,7 @@ fn turn_program_uses_catalog_and_preserves_legacy_models() {
 fn refusal_guidance_uses_the_model_catalog() {
     let mut model = crate::test_support::TEST_MODEL_PRESETS[0].clone();
     model.available_access_programs = Some(ModelAccessPrograms {
+        daybreak_availability: Default::default(),
         cyber: vec![CyberAccessProgram::Standard],
     });
     for (name, expected) in [
@@ -77,7 +82,7 @@ fn refusal_guidance_uses_the_model_catalog() {
                 std::slice::from_ref(&model),
                 name,
                 /*enabled*/ false,
-                /*can_enable_daybreak*/ true,
+                /*can_switch_model*/ true,
             ),
             expected
         );
@@ -93,7 +98,7 @@ fn refusal_guidance_uses_the_model_catalog() {
             std::slice::from_ref(&model),
             &model.model,
             /*enabled*/ false,
-            /*can_enable_daybreak*/ true,
+            /*can_switch_model*/ true,
         ),
         Notice::Disabled
     );
@@ -102,7 +107,7 @@ fn refusal_guidance_uses_the_model_catalog() {
             std::slice::from_ref(&model),
             &model.model,
             /*enabled*/ true,
-            /*can_enable_daybreak*/ true,
+            /*can_switch_model*/ true,
         ),
         Notice::Enabled
     );
@@ -113,28 +118,70 @@ fn refusal_guidance_uses_the_model_catalog() {
             std::slice::from_ref(&model),
             &model.model,
             /*enabled*/ false,
-            /*can_enable_daybreak*/ true
+            /*can_switch_model*/ true
         ),
         Notice::Disabled
     );
-    let other = model.clone();
+    let mut other = model.clone();
+    other.show_in_picker = true;
+    other.model_specialty = None;
     model.model = "gpt-5.6-sol".into();
     model.available_access_programs.as_mut().unwrap().cyber = vec![CyberAccessProgram::Standard];
     assert_eq!(
         notice_for_setting(
-            &[model.clone(), other],
+            &[model.clone(), other.clone()],
             &model.model,
             /*enabled*/ false,
-            /*can_enable_daybreak*/ true
+            /*can_switch_model*/ true
+        ),
+        Notice::SwitchModel(other.model.clone())
+    );
+    let mut preferred = other.clone();
+    other.is_default = false;
+    preferred.model = "preferred".into();
+    preferred.is_default = true;
+    let mut hidden = preferred.clone();
+    hidden.show_in_picker = false;
+    hidden.model = "hidden".into();
+    let mut auto = preferred.clone();
+    auto.model = "auto".into();
+    let mut red = preferred.clone();
+    red.model = "red".into();
+    red.available_access_programs.as_mut().unwrap().cyber = vec![CyberAccessProgram::DaybreakRed];
+    let mut models = vec![model.clone(), hidden, auto, red];
+    let notice = |models: &[ModelPreset], enabled| {
+        notice_for_setting(
+            models,
+            &model.model,
+            enabled,
+            /*can_switch_model*/ true,
+        )
+    };
+    assert_eq!(notice(&models, /*enabled*/ false), Notice::Apply);
+    models.extend([other, preferred]);
+    for enabled in [false, true] {
+        assert_eq!(
+            notice(&models, enabled),
+            Notice::SwitchModel("preferred".into())
+        );
+    }
+    assert_eq!(
+        notice_for_setting(
+            &models,
+            &model.model,
+            /*enabled*/ false,
+            /*can_switch_model*/ false
         ),
         Notice::Apply
     );
+    models[0].available_access_programs = None;
+    assert_eq!(notice(&models, /*enabled*/ false), Notice::Apply);
     assert_eq!(
         notice_for_setting(
             &[],
             "gpt-6-astra",
             /*enabled*/ false,
-            /*can_enable_daybreak*/ true
+            /*can_switch_model*/ true
         ),
         Notice::Apply
     );

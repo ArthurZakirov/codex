@@ -24,6 +24,7 @@ fn computer(id: &str) -> ThreadItemPayload {
 fn turn(id: &str, items: Vec<ThreadItemPayload>) -> Turn {
     Turn {
         id: id.to_string(),
+        client_turn_id: None,
         root_turn_id: None,
         items: items.into_iter().map(ThreadItem::untimed).collect(),
         items_view: TurnItemsView::Full,
@@ -164,6 +165,7 @@ fn joins_respect_actual_turns_and_intervening_items() {
         expected[0].transcript_lines(/*width*/ 80),
     );
     turns[0].items[1] = ThreadItem::untimed(ThreadItemPayload::AgentMessage {
+        file_environment: None,
         moderation: None,
         id: "message".to_string(),
         text: "Visible boundary".to_string(),

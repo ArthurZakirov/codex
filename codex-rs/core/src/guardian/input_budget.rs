@@ -15,6 +15,7 @@ use codex_guardian_context::HistoryTruncation;
 use codex_guardian_context::PreparedElasticContext;
 use codex_guardian_context::RequestBudget;
 use codex_guardian_context::effective_input_token_limit;
+use codex_guardian_reviewer::ReviewResponseSelection;
 use codex_history::ResponseItemEnvelope;
 use codex_protocol::config_types::ReasoningSummary;
 use codex_protocol::error::CodexErr;
@@ -26,7 +27,8 @@ use codex_user_input::ResolvedUserInput;
 
 use crate::context::ContextualUserFragment;
 use crate::context::GuardianBudgetOmission;
-use crate::context_manager::estimate_item_token_count;
+use crate::guardian_review::OptionalReviewInputs;
+use crate::guardian_review::review_input_tokens;
 use crate::responses_metadata::CodexResponsesRequestKind;
 use crate::session::TurnInput;
 use crate::session::session::Session;
@@ -36,8 +38,47 @@ use crate::session::turn_context::TurnContext;
 
 #[derive(Clone)]
 pub(crate) struct PendingReviewContext {
+    pub optional: OptionalReviewInputs,
     pub context: ComposedContext,
     pub elastic: Option<codex_guardian_context::ElasticBudgetConfig>,
+}
+
+/// Written once on successful admission, including when only the action fit.
+pub(crate) struct AdmittedReviewInputs(pub usize);
+
+impl OptionalReviewInputs {
+    fn select(
+        &self,
+        available: usize,
+        truncation: HistoryTruncation,
+        context: &ComposedContext,
+    ) -> CodexResult<(usize, Option<ResponseItem>)> {
+        let fitting_prefix = |mut remaining: usize| {
+            for (index, item) in self.items.iter().enumerate() {
+                let cost = review_input_tokens(item);
+                if cost > remaining {
+                    return index;
+                }
+                remaining -= cost;
+            }
+            self.items.len()
+        };
+        if !self.has_more && fitting_prefix(available) == self.items.len() {
+            return Ok((self.items.len(), None));
+        }
+        // The action and inbox share one omission notice for the whole request.
+        let notice = (!context.has_budget_omission())
+            .then(|| ContextualUserFragment::into(GuardianBudgetOmission));
+        let available = available
+            .checked_sub(notice.as_ref().map_or(0, review_input_tokens))
+            .ok_or(CodexErr::ContextWindowExceeded)?;
+        let included = fitting_prefix(available);
+        // Retry only if compaction could admit more of the supplied items.
+        if included < self.items.len() && truncation == HistoryTruncation::Preserve {
+            return Err(CodexErr::ContextWindowExceeded);
+        }
+        Ok((included, notice))
+    }
 }
 
 /// Delivery preparation finishes before either budget policy selects evidence.
@@ -210,20 +251,29 @@ pub(crate) async fn finalize(
             .map(codex_history::ResponseItemEnvelope::into_item)
             .collect(),
         step,
-        session.get_prompt_base_instructions().await,
-        session.current_window_uses_incremental_tools(step).await,
+        session.top_level_instructions(step).await,
     );
-    let request = session.services.model_client.build_responses_request(
+    let metadata = session
+        .responses_metadata(step, CodexResponsesRequestKind::Turn)
+        .await;
+    let mut request = session.services.model_client.build_responses_request(
         &prompt,
         model,
         /*effort*/ None,
         ReasoningSummary::None,
         /*service_tier*/ None,
-        &session
-            .responses_metadata(step, CodexResponsesRequestKind::Turn)
-            .await,
+        &metadata,
         /*include_internal*/ true,
     )?;
+    // The pending call is budgeted as evidence. Reserve only its replay schema here.
+    if let Some(declaration) = &metadata.guardian_replay_tool
+        && let Some(call) = pending.context.pending_tool_call()
+    {
+        request.tools = Some(crate::client::guardian_replay_tools(
+            declaration,
+            request.input.iter().chain([call]),
+        )?);
+    }
     let mut existing = super::request_budget::estimate_request_tokens(&request)
         .max(usize::try_from(session.get_total_token_usage().await).unwrap_or(usize::MAX));
     // These reminders are appended after the accepted input. Reserve their full
@@ -236,12 +286,8 @@ pub(crate) async fn finalize(
         .enabled(Feature::CurrentTimeReminder)
         && step.turn.config.current_time_reminder.is_some()
     {
-        let reminder = ContextualUserFragment::into(crate::context::CurrentTimeReminder::new(
-            chrono::Utc::now(),
-        ));
-        existing = existing.saturating_add(
-            usize::try_from(estimate_item_token_count(&reminder)).unwrap_or(usize::MAX),
-        );
+        let reminder = session.current_time_reminder_message(chrono::Utc::now(), step)?;
+        existing = existing.saturating_add(review_input_tokens(&reminder));
     }
     if matches!(
         &session.agent_runtime,
@@ -253,9 +299,7 @@ pub(crate) async fn finalize(
         .await
     {
         let reminder = session.budget_reminder_item(&reminder);
-        existing = existing.saturating_add(
-            usize::try_from(estimate_item_token_count(&reminder)).unwrap_or(usize::MAX),
-        );
+        existing = existing.saturating_add(review_input_tokens(&reminder));
     }
     // Reserve the real input annotations as well as the shared content cost.
     // Removing optional items can only reduce this metadata. The remaining
@@ -267,9 +311,7 @@ pub(crate) async fn finalize(
     let budget = RequestBudget {
         max_input_tokens: effective_input_token_limit(model, step.turn.config.model_context_window)
             .saturating_sub(super::request_budget::INPUT_TOKEN_MARGIN),
-        existing_context_tokens: existing.saturating_add(
-            usize::try_from(estimate_item_token_count(&framing)).unwrap_or(usize::MAX),
-        ),
+        existing_context_tokens: existing.saturating_add(review_input_tokens(&framing)),
     };
     // A fresh session starts with the full current parent window. Keep its checkpoint
     // and apply the existing final selection instead of compacting and restarting.
@@ -295,6 +337,22 @@ pub(crate) async fn finalize(
                 error => CodexErr::InvalidRequest(error.to_string()),
             }
         })?;
+    // Both the action and optional evidence stay pending on a compaction retry.
+    let attachments = &session.services.thread_extension_data;
+    let optional = &pending.optional;
+    let (included, notice) = if optional.items.is_empty() && !optional.has_more {
+        (0, None)
+    } else {
+        let available = budget
+            .max_input_tokens
+            .saturating_sub(budget.existing_context_tokens)
+            .saturating_sub(context.estimated_tokens());
+        optional
+            .select(available, history_truncation, &context)
+            .inspect_err(|_| {
+                attachments.insert(super::request_budget::ExhaustedReviewBudget::Detected);
+            })?
+    };
     for (section, cost) in context.section_costs() {
         for (measurement, value) in cost.measurements() {
             session
@@ -312,6 +370,7 @@ pub(crate) async fn finalize(
                 );
         }
     }
+    let truncated = std::mem::take(&mut context.truncated);
     let observations = std::mem::take(&mut context.truncations);
     match context.clone().into_annotated_user_inputs() {
         Ok((user_input, metadata)) => {
@@ -382,6 +441,13 @@ pub(crate) async fn finalize(
         }
         Err(error) => return Err(CodexErr::InvalidRequest(error.to_string())),
     }
+    if let Some(selection) = session
+        .services
+        .thread_extension_data
+        .get::<ReviewResponseSelection>()
+    {
+        selection.record_truncation(truncated);
+    }
     // Match async classification accounting: one count per component/disposition
     // for this accepted input, with byte totals across all reduction stages.
     let mut truncations: BTreeMap<(&str, &str), (usize, usize)> = BTreeMap::new();
@@ -428,14 +494,15 @@ pub(crate) async fn finalize(
         elastic: pending.elastic.clone(),
         history_version,
     });
-    session
-        .services
-        .thread_extension_data
-        .remove::<PendingReviewContext>();
-    session
-        .services
-        .thread_extension_data
-        .remove::<super::request_budget::ExhaustedReviewBudget>();
+    let evidence = optional.items[..included]
+        .iter()
+        .cloned()
+        .chain(notice)
+        .map(|item| TurnInput::ResponseItem(ResponseItemEnvelope::new(item)));
+    input.splice(..0, evidence);
+    attachments.insert(AdmittedReviewInputs(included));
+    attachments.remove::<PendingReviewContext>();
+    attachments.remove::<super::request_budget::ExhaustedReviewBudget>();
     Ok(())
 }
 

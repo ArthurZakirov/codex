@@ -20,6 +20,7 @@ use http::HeaderValue;
 
 use crate::NetworkPolicy;
 use crate::chatgpt_cloudflare_cookies::ChatGptCookieStore;
+use crate::client_builder::ProxyRouting;
 use crate::custom_ca::BuildCustomCaTransportError;
 use crate::custom_ca::build_reqwest_client_with_custom_ca;
 use sha2::Digest;
@@ -172,6 +173,34 @@ pub struct HttpClientFactory {
     network_policy: NetworkPolicy,
 }
 
+/// A pool is valid only for the same proxy route and native trust settings.
+/// If a lazy build falls back to another configuration, discard it on the next request.
+#[derive(PartialEq, Eq)]
+pub struct HttpClientReuseKey {
+    #[cfg(target_os = "macos")]
+    trust: crate::native_roots::PlatformTrust,
+    pub(crate) proxy: ProxyRouting,
+    pub(crate) fallback: OnceLock<()>,
+}
+
+#[cfg(target_os = "macos")]
+fn reusable_default_proxy(
+    env: &dyn EnvSource,
+    disabled: fn() -> Option<bool>,
+) -> Option<ProxyRouting> {
+    let configured = |name: &str| proxy_env_value(env, name).is_some();
+    let http = configured("HTTP_PROXY");
+    let https = configured("HTTPS_PROXY");
+    if http && https {
+        return Some(ProxyRouting::TransportDefault);
+    }
+    // Partial overrides can still pick up the missing values from the OS.
+    if http || https || configured("ALL_PROXY") {
+        return None;
+    }
+    disabled()?.then_some(ProxyRouting::Direct)
+}
+
 impl PartialEq for HttpClientFactory {
     fn eq(&self, other: &Self) -> bool {
         self.outbound_proxy_policy == other.outbound_proxy_policy
@@ -203,6 +232,40 @@ impl fmt::Debug for HttpClientFactory {
 }
 
 impl HttpClientFactory {
+    /// Only the default transport without custom trust can share a pool.
+    /// macOS proxy and certificate lookups can block, even on a cache hit.
+    pub async fn reuse_key(&self) -> Option<HttpClientReuseKey> {
+        if self.outbound_proxy_policy != OutboundProxyPolicy::ReqwestDefault
+            || crate::custom_ca::has_custom_trust()
+        {
+            return None;
+        }
+        // On Windows reqwest can fill missing proxy settings from the OS.
+        #[cfg(windows)]
+        if ["HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY"]
+            .iter()
+            .any(|name| proxy_env_value(&ProcessEnv, name).is_none())
+        {
+            return None;
+        }
+        #[cfg(target_os = "macos")]
+        let (proxy, trust) = tokio::task::spawn_blocking(|| {
+            let proxy = reusable_default_proxy(&ProcessEnv, macos::manual_proxies_disabled)?;
+            Some((proxy, crate::native_roots::platform_trust()?))
+        })
+        .await
+        .ok()??;
+        Some(HttpClientReuseKey {
+            #[cfg(target_os = "macos")]
+            trust,
+            #[cfg(target_os = "macos")]
+            proxy,
+            #[cfg(not(target_os = "macos"))]
+            proxy: ProxyRouting::TransportDefault,
+            fallback: OnceLock::new(),
+        })
+    }
+
     /// Creates a factory from the outbound proxy policy resolved by the application.
     pub const fn new(outbound_proxy_policy: OutboundProxyPolicy) -> Self {
         Self {
@@ -260,11 +323,6 @@ impl HttpClientFactory {
         self.chatgpt_cookie_store =
             (!cookies.is_empty()).then(|| Arc::new(ChatGptCookieStore::new(cookies)));
         self
-    }
-
-    /// Returns whether ChatGPT cookie-store clients have additional configured cookies.
-    pub fn has_chatgpt_cookies(&self) -> bool {
-        self.chatgpt_cookie_store.is_some()
     }
 
     pub(crate) fn chatgpt_cookie_store(&self) -> Option<Arc<ChatGptCookieStore>> {
@@ -646,8 +704,11 @@ fn cache_system_proxy_decision(request_url: &str, decision: SystemProxyDecision)
 ///
 /// This is public only so tests in HTTP-client consumers can exercise system-proxy routing
 /// deterministically on every supported platform.
-pub fn cache_system_proxy_route_for_test(request_url: &str, proxy_url: String) {
-    cache_system_proxy_decision(request_url, SystemProxyDecision::Proxy { url: proxy_url });
+pub fn cache_system_proxy_route_for_test(request_url: &str, proxy_url: impl Into<Option<String>>) {
+    let decision = proxy_url.into().map_or(SystemProxyDecision::Direct, |url| {
+        SystemProxyDecision::Proxy { url }
+    });
+    cache_system_proxy_decision(request_url, decision);
 }
 
 fn insert_system_proxy_cache_entry(

@@ -13,6 +13,7 @@ mod pending_thread_metadata;
 mod projects;
 mod read_thread;
 mod revert_thread;
+mod rollout_image_hydration;
 mod rollout_migration;
 // This lands before the reader PRs that consume the shared lineage resolver.
 #[allow(dead_code)]
@@ -21,10 +22,16 @@ mod search_threads;
 mod thread_attachments;
 mod thread_history;
 mod thread_history_materialization;
+#[cfg(test)]
+#[path = "thread_image_cleanup_tests.rs"]
+mod thread_image_cleanup_tests;
 mod thread_rollout_resolver;
 mod thread_sections;
 mod unarchive_thread;
 mod update_thread_metadata;
+
+pub use thread_history::ImageHydration;
+pub use thread_history::turn_sources::TurnChange;
 
 #[cfg(test)]
 #[path = "compression_writer_tests.rs"]
@@ -38,6 +45,8 @@ mod pending_thread_metadata_tests;
 #[cfg(test)]
 #[path = "read_thread_tests.rs"]
 mod read_thread_tests;
+#[cfg(all(test, unix))]
+mod realtime_input_tests;
 #[cfg(test)]
 mod test_support;
 #[cfg(test)]
@@ -45,16 +54,24 @@ mod test_support;
 mod timestamp_metadata_tests;
 
 use codex_protocol::ThreadId;
+use codex_protocol::protocol::GitInfo;
+use codex_protocol::protocol::SessionMeta;
 use codex_protocol::protocol::ThreadHistoryMode;
+use codex_protocol::realtime::RealtimeItem;
+use codex_rollout::ResponseItemEnvelope;
+use codex_rollout::RolloutGitInfo;
 use codex_rollout::RolloutItem;
 use codex_rollout::RolloutRecorder;
 use codex_rollout::StateDbHandle;
 use codex_rollout::WriterLockCoordinator;
 use codex_state::SqliteConfig;
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::collections::hash_map::Entry;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 use tokio::sync::Mutex;
 use tokio::sync::OnceCell;
 use tokio::sync::OwnedMutexGuard;
@@ -110,6 +127,7 @@ use crate::StoredThreadSection;
 use crate::StoredThreadSectionsPage;
 use crate::ThreadAttachmentOwnerPage;
 use crate::ThreadAttachmentPage;
+use crate::ThreadHistoryHead;
 use crate::ThreadMetadataPatch;
 use crate::ThreadOccurrenceSearchPage;
 use crate::ThreadPage;
@@ -157,7 +175,10 @@ pub struct LocalThreadStore {
     /// Queue local history writers before they take a pool connection so readers
     /// can use the other connections while SQLite's single writer is busy.
     thread_history_writer: Arc<Semaphore>,
+    pub(crate) turn_changes:
+        Arc<std::sync::OnceLock<Box<thread_history::turn_sources::Subscriber>>>,
     thread_data_cleanup: Option<Arc<ThreadDataCleanup>>,
+    realtime_frames_local_enabled: Arc<AtomicBool>,
     #[cfg(test)]
     startup_migration_retry_gate: Option<Arc<StartupMigrationRetryGate>>,
 }
@@ -176,6 +197,13 @@ struct LiveRecorderEntry {
     // so missing SQLite rows can still be seeded.
     history_mode: ThreadHistoryMode,
     writer_lock: WriterLockGuard,
+    realtime_seals: Arc<Mutex<RealtimeSeals>>,
+}
+
+#[derive(Default)]
+struct RealtimeSeals {
+    pending: Option<String>,
+    committed: HashSet<String>,
 }
 
 #[derive(Default)]
@@ -187,6 +215,9 @@ struct LiveWriterLocks {
 
 #[derive(Default)]
 struct ThreadCoordination {
+    // A skipped line may belong to a later turn. Keep indexing history, but stop
+    // notifying for this thread so subscribers cannot mistake a partial turn for a complete one.
+    turn_change_notifications_stopped: AtomicBool,
     // Serializes writes and holds the next item ordinal observed in this writer’s rollout.
     writer: Arc<Mutex<u64>>,
     // Forks hold a shared lease until their child reference is durable; deletion, archive, and
@@ -286,7 +317,9 @@ impl LocalThreadStore {
             state_db,
             thread_history_db: Arc::new(OnceCell::new()),
             thread_history_writer: Arc::new(Semaphore::new(/* permits */ 1)),
+            turn_changes: Default::default(),
             thread_data_cleanup: None,
+            realtime_frames_local_enabled: Arc::new(AtomicBool::new(false)),
             #[cfg(test)]
             startup_migration_retry_gate: None,
         }
@@ -303,9 +336,29 @@ impl LocalThreadStore {
         self
     }
 
+    /// Controls new realtime-frame enrollment without changing existing enrolled threads.
+    pub fn set_realtime_frames_local_enabled(&self, enabled: bool) {
+        self.realtime_frames_local_enabled
+            .store(enabled, Ordering::Relaxed);
+    }
+
     /// Return the state DB handle used by local rollout writers.
     pub async fn state_db(&self) -> Option<StateDbHandle> {
         self.state_db.clone()
+    }
+
+    // Optional metadata must not compete with ordinary history on shared NFS storage.
+    pub async fn turn_metadata_enabled(&self) -> bool {
+        self.state_db.is_some() && matches!(self.config.sqlite.is_nfs().await, Ok(false))
+    }
+
+    /// Finds images owned by a thread even when an earlier deletion already removed its rollout.
+    pub async fn has_owned_thread_images(&self, thread_id: ThreadId) -> ThreadStoreResult<bool> {
+        codex_rollout::has_thread_images(self.config.codex_home.as_path(), &[thread_id])
+            .await
+            .map_err(|err| ThreadStoreError::Internal {
+                message: format!("failed to inspect thread images: {err}"),
+            })
     }
 
     async fn thread_history_db(&self) -> ThreadStoreResult<&sqlx::SqlitePool> {
@@ -426,6 +479,7 @@ impl LocalThreadStore {
                     rollout_id,
                     history_mode,
                     writer_lock,
+                    realtime_seals: Arc::new(Mutex::new(RealtimeSeals::default())),
                 });
                 Ok(())
             }
@@ -490,12 +544,38 @@ impl LocalThreadStore {
 
     /// Lists projection-backed turns without enabling app-server routing yet.
     pub async fn list_turns(&self, params: ListTurnsParams) -> ThreadStoreResult<TurnPage> {
-        thread_history::list_turns(self, params).await
+        thread_history::list_turns(self, params, thread_history::TurnReadOptions::default()).await
     }
 
-    /// Lists projection-backed items without enabling app-server routing yet.
+    /// Reads each completed turn's source position in the same snapshot as its summary.
+    pub async fn list_turns_with_sources(
+        &self,
+        params: ListTurnsParams,
+        turn_id: Option<&str>,
+        images: ImageHydration,
+    ) -> ThreadStoreResult<TurnPage> {
+        let options = thread_history::TurnReadOptions {
+            include_sources: true,
+            turn_id,
+            images,
+        };
+        thread_history::list_turns(self, params, options).await
+    }
+
+    /// Lists items with all image references resolved.
     pub async fn list_items(&self, params: ListItemsParams) -> ThreadStoreResult<ItemPage> {
-        thread_history::list_items(self, params).await
+        self.list_items_with_images(params, ImageHydration::Eager)
+            .await
+    }
+
+    /// Selects which images to load before projecting an item page or reading a single image.
+    /// Only eager pages can be returned to a client without further processing.
+    pub async fn list_items_with_images(
+        &self,
+        params: ListItemsParams,
+        images: ImageHydration,
+    ) -> ThreadStoreResult<ItemPage> {
+        thread_history::list_items(self, params, images).await
     }
 
     /// Reads the independent realtime projection without starting a runtime.
@@ -524,10 +604,33 @@ impl LocalThreadStore {
 }
 
 impl ThreadStore for LocalThreadStore {
-    fn model_ids(&self) -> Option<Arc<dyn codex_state::SessionModelIdStore>> {
-        self.state_db
+    fn seal_realtime_items(
+        &self,
+        thread_id: ThreadId,
+        items: Vec<RealtimeItem>,
+    ) -> ThreadStoreFuture<'_, ()> {
+        Box::pin(async move { live_writer::seal_realtime_items(self, thread_id, items).await })
+    }
+
+    fn seal_realtime_input(
+        &self,
+        thread_id: ThreadId,
+        frames: Vec<RealtimeItem>,
+        input: ResponseItemEnvelope,
+    ) -> ThreadStoreFuture<'_, ()> {
+        Box::pin(
+            async move { live_writer::seal_realtime_input(self, thread_id, frames, input).await },
+        )
+    }
+
+    fn model_ids(&self) -> ThreadStoreResult<Arc<dyn codex_state::SessionModelIdStore>> {
+        let state_db = self
+            .state_db
             .clone()
-            .map(|db| db as Arc<dyn codex_state::SessionModelIdStore>)
+            .ok_or_else(|| ThreadStoreError::Internal {
+                message: "session model IDs require an initialized state database".into(),
+            })?;
+        Ok(state_db)
     }
 
     fn default_history_mode(&self) -> ThreadHistoryMode {
@@ -539,7 +642,23 @@ impl ThreadStore for LocalThreadStore {
     }
 
     fn create_thread(&self, params: CreateThreadParams) -> ThreadStoreFuture<'_, ()> {
-        Box::pin(async move { live_writer::create_thread(self, params).await })
+        Box::pin(live_writer::create_thread(
+            self,
+            params,
+            RolloutGitInfo::CollectOnWrite,
+        ))
+    }
+
+    fn create_thread_with_git_info(
+        &self,
+        params: CreateThreadParams,
+        git_info: Option<GitInfo>,
+    ) -> ThreadStoreFuture<'_, ()> {
+        Box::pin(live_writer::create_thread(
+            self,
+            params,
+            RolloutGitInfo::Captured(git_info),
+        ))
     }
 
     fn stage_pending_thread_metadata(
@@ -629,11 +748,25 @@ impl ThreadStore for LocalThreadStore {
         Box::pin(LocalThreadStore::load_history(self, params))
     }
 
+    fn read_session_meta(
+        &self,
+        params: LoadThreadHistoryParams,
+    ) -> ThreadStoreFuture<'_, SessionMeta> {
+        Box::pin(read_thread::read_session_meta(self, params))
+    }
+
     fn load_latest_model_context(
         &self,
         params: LoadThreadHistoryParams,
     ) -> ThreadStoreFuture<'_, StoredModelContext> {
         Box::pin(async move { model_context::load_latest_model_context(self, params).await })
+    }
+
+    fn load_latest_fork_settings(
+        &self,
+        thread_id: ThreadId,
+    ) -> ThreadStoreFuture<'_, Vec<RolloutItem>> {
+        Box::pin(model_context::load_latest_fork_settings(self, thread_id))
     }
 
     fn read_original_history(
@@ -806,12 +939,30 @@ impl ThreadStore for LocalThreadStore {
         Box::pin(async move { projects::delete_project(self, project_id).await })
     }
 
-    fn realtime_frames_enabled(&self, _thread_id: ThreadId) -> ThreadStoreFuture<'_, bool> {
-        Box::pin(async { Ok(self.state_db.is_some()) })
+    fn realtime_frames_enabled(&self, thread_id: ThreadId) -> ThreadStoreFuture<'_, bool> {
+        Box::pin(async move {
+            if self.state_db.is_none() {
+                return Ok(false);
+            }
+            // Legacy rollout migration rewrites rolled-back history. Enroll only once
+            // the live thread is already paginated, so the realtime stream stays intact.
+            let (_, _, history_mode) = live_writer::live_writer_parts(self, thread_id).await?;
+            if history_mode != ThreadHistoryMode::Paginated {
+                return Ok(false);
+            }
+            if self.realtime_frames_local_enabled.load(Ordering::Relaxed) {
+                return Ok(true);
+            }
+            thread_history::has_canonical_realtime_session(self, thread_id).await
+        })
     }
 
     fn supports_paginated_history_lists(&self) -> bool {
         self.state_db.is_some()
+    }
+
+    fn read_history_head(&self, thread_id: ThreadId) -> ThreadStoreFuture<'_, ThreadHistoryHead> {
+        Box::pin(thread_history::read_history_head(self, thread_id))
     }
 
     fn list_turns(&self, params: ListTurnsParams) -> ThreadStoreFuture<'_, TurnPage> {
@@ -831,6 +982,25 @@ impl ThreadStore for LocalThreadStore {
         params: crate::ListRealtimeParams,
     ) -> ThreadStoreFuture<'_, crate::RealtimePage> {
         Box::pin(LocalThreadStore::list_realtime(self, params))
+    }
+
+    fn load_realtime_session(
+        &self,
+        thread_id: ThreadId,
+        realtime_session_id: String,
+    ) -> ThreadStoreFuture<'_, Option<Vec<codex_protocol::realtime::RealtimeItem>>> {
+        Box::pin(thread_history::load_realtime_session(
+            self,
+            thread_id,
+            realtime_session_id,
+        ))
+    }
+
+    fn load_realtime_session_head(
+        &self,
+        thread_id: ThreadId,
+    ) -> ThreadStoreFuture<'_, Option<String>> {
+        Box::pin(thread_history::load_realtime_session_head(self, thread_id))
     }
 
     fn search_threads(
@@ -951,6 +1121,7 @@ mod tests {
     use codex_protocol::protocol::TurnContextItem;
     use codex_protocol::protocol::TurnStartedEvent;
     use codex_protocol::protocol::UserMessageEvent;
+    use codex_rollout::RolloutImageMode;
     use codex_rollout::RolloutItem;
     use pretty_assertions::assert_eq;
     use tempfile::TempDir;
@@ -962,6 +1133,56 @@ mod tests {
     use crate::local::test_support::write_archived_session_file;
     use crate::local::test_support::write_session_file;
     use crate::local::test_support::write_session_file_with_history_mode;
+
+    #[tokio::test]
+    async fn realtime_frames_require_enabled_paginated_local_history() {
+        let home = TempDir::new().expect("temp dir");
+        let config = test_config(home.path());
+        let runtime = codex_state::StateRuntime::init(
+            config.sqlite.clone(),
+            config.default_model_provider_id.clone(),
+        )
+        .await
+        .expect("state db should initialize");
+        let store = Arc::new(LocalThreadStore::new(config, Some(runtime)));
+
+        for (history_mode, expected) in [
+            (ThreadHistoryMode::Legacy, false),
+            (ThreadHistoryMode::Paginated, true),
+        ] {
+            let thread_id = ThreadId::default();
+            let mut params = create_thread_params(thread_id);
+            params.history_mode = history_mode;
+            let live_thread = LiveThread::create(store.clone(), params)
+                .await
+                .expect("create live thread");
+            assert!(!store.realtime_frames_enabled(thread_id).await.unwrap());
+            store.set_realtime_frames_local_enabled(/*enabled*/ true);
+            assert_eq!(
+                store.realtime_frames_enabled(thread_id).await.unwrap(),
+                expected
+            );
+            if expected {
+                live_thread
+                    .append_items(&[RolloutItem::RealtimeItem(RealtimeItem {
+                        id: "realtime-session-start:call-1".to_string(),
+                        realtime_session_id: "call-1".to_string(),
+                        observed_at_ms: Some(1),
+                        content:
+                            codex_protocol::realtime::RealtimeItemContent::RealtimeSessionStarted,
+                    })])
+                    .await
+                    .unwrap();
+                live_thread.persist(PersistContext::Standard).await.unwrap();
+                live_thread.flush().await.unwrap();
+            }
+            store.set_realtime_frames_local_enabled(/*enabled*/ false);
+            assert_eq!(
+                store.realtime_frames_enabled(thread_id).await.unwrap(),
+                expected
+            );
+        }
+    }
 
     #[tokio::test]
     async fn live_writer_lifecycle_writes_and_closes() {
@@ -1139,6 +1360,7 @@ mod tests {
                     cwd: Some(home.path().to_path_buf()),
                     model_provider: "test-provider".to_string(),
                     memory_mode: ThreadMemoryMode::Enabled,
+                    rollout_image_mode: RolloutImageMode::Inline,
                 },
             },
             /*resume_preparation*/ None,
@@ -1215,6 +1437,7 @@ mod tests {
             store,
             params,
             &[user_message_item("legacy-only event"), parent.clone()],
+            /*create_preparation*/ None,
             &mut guard,
         )
         .await
@@ -1317,6 +1540,7 @@ mod tests {
                 TurnStartedEvent {
                     turn_attribution: None,
                     turn_id: "turn-1".to_string(),
+                    client_turn_id: None,
                     root_turn_id: None,
                     trace_id: None,
                     started_at: None,
@@ -1337,6 +1561,7 @@ mod tests {
         live_thread
             .append_items(&[
                 RolloutItem::EventMsg(EventMsg::AgentMessage(AgentMessageEvent {
+                    file_environment: None,
                     moderation: None,
                     message: "commentary".to_string(),
                     phase: Some(MessagePhase::Commentary),
@@ -1364,6 +1589,7 @@ mod tests {
                 RolloutItem::EventMsg(EventMsg::TurnComplete(TurnCompleteEvent {
                     root_turn_id: None,
                     turn_id: "turn-1".to_string(),
+                    client_turn_id: None,
                     started_at: None,
                     last_agent_message: None,
                     error: None,
@@ -1533,6 +1759,7 @@ mod tests {
                     cwd: Some(home.path().to_path_buf()),
                     model_provider: "different-provider".to_string(),
                     memory_mode: ThreadMemoryMode::Enabled,
+                    rollout_image_mode: RolloutImageMode::Inline,
                 },
             },
             /*resume_preparation*/ None,
@@ -1590,6 +1817,7 @@ mod tests {
                     cwd: Some(home.path().to_path_buf()),
                     model_provider: "different-provider".to_string(),
                     memory_mode: ThreadMemoryMode::Enabled,
+                    rollout_image_mode: RolloutImageMode::Inline,
                 },
             },
             /*resume_preparation*/ None,
@@ -1756,7 +1984,7 @@ mod tests {
             .await
             .expect_err("indexing must fail");
         first
-            .ensure_no_attached_threads(&[parent])
+            .preflight_delete_threads(&[parent], /*include_fork_references*/ false)
             .await
             .expect("failed creation must not leave an attached rollout");
         assert!(
@@ -2080,6 +2308,7 @@ mod tests {
                     cwd: None,
                     model_provider: "test-provider".to_string(),
                     memory_mode: ThreadMemoryMode::Enabled,
+                    rollout_image_mode: RolloutImageMode::Inline,
                 },
             })
             .await
@@ -2145,7 +2374,7 @@ mod tests {
         assert!(history.items.iter().any(|item| {
             matches!(
                 item,
-                RolloutItem::EventMsg(EventMsg::UserMessage(event)) if event.message == "external history item"
+                RolloutItem::EventMsg { event: EventMsg::UserMessage(event), .. } if event.message == "external history item"
             )
         }));
     }
@@ -2188,7 +2417,7 @@ mod tests {
         assert!(thread.history.expect("history").items.iter().any(|item| {
             matches!(
                 item,
-                RolloutItem::EventMsg(EventMsg::UserMessage(event)) if event.message == "Hello from user"
+                RolloutItem::EventMsg { event: EventMsg::UserMessage(event), .. } if event.message == "Hello from user"
             )
         }));
 
@@ -2279,7 +2508,7 @@ mod tests {
         assert!(history.items.iter().any(|item| {
             matches!(
                 item,
-                RolloutItem::EventMsg(EventMsg::UserMessage(event)) if event.message == "archived live history item"
+                RolloutItem::EventMsg { event: EventMsg::UserMessage(event), .. } if event.message == "archived live history item"
             )
         }));
     }
@@ -2325,7 +2554,13 @@ mod tests {
                 .expect("history")
                 .items
                 .iter()
-                .filter(|item| matches!(item, RolloutItem::EventMsg(EventMsg::UserMessage(_))))
+                .filter(|item| matches!(
+                    item,
+                    RolloutItem::EventMsg {
+                        event: EventMsg::UserMessage(_),
+                        ..
+                    }
+                ))
                 .count(),
             1
         );
@@ -2452,14 +2687,14 @@ mod tests {
         assert!(items.iter().any(|item| {
             matches!(
                 item,
-                RolloutItem::EventMsg(EventMsg::ItemCompleted(event))
+                RolloutItem::EventMsg { event: EventMsg::ItemCompleted(event), .. }
                     if event.turn_id == "turn-1"
             )
         }));
         assert!(!items.iter().any(|item| {
             matches!(
                 item,
-                RolloutItem::EventMsg(EventMsg::UserMessage(event))
+                RolloutItem::EventMsg { event: EventMsg::UserMessage(event), .. }
                     if event.message == "legacy event should not persist"
             )
         }));
@@ -2484,6 +2719,8 @@ mod tests {
             multi_agent_version: None,
             history_mode: ThreadHistoryMode::Legacy,
             history_base: None,
+            last_inherited_turn_id: None,
+            inherited_history_visibility: Default::default(),
             subagent_history_start_ordinal: None,
             initial_window_id: codex_protocol::ContextWindowId::new_uuid_v7(),
             runtime_workspace_roots: None,
@@ -2505,6 +2742,7 @@ mod tests {
             cwd: Some(std::env::current_dir().expect("cwd")),
             model_provider: "test-provider".to_string(),
             memory_mode: ThreadMemoryMode::Enabled,
+            rollout_image_mode: RolloutImageMode::Inline,
         }
     }
 
@@ -2526,7 +2764,7 @@ mod tests {
         assert!(items.iter().any(|item| {
             matches!(
                 item,
-                RolloutItem::EventMsg(EventMsg::UserMessage(event)) if event.message == expected
+                RolloutItem::EventMsg { event: EventMsg::UserMessage(event), .. } if event.message == expected
             )
         }));
     }

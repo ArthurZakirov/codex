@@ -56,10 +56,6 @@ use codex_app_server_protocol::McpServerStatusDetail;
 use codex_app_server_protocol::ToolRequestUserInputAnswer;
 use codex_app_server_protocol::ToolRequestUserInputQuestion;
 use codex_app_server_protocol::WebSearchAction;
-#[cfg(test)]
-use codex_config::types::McpServerTransportConfig;
-#[cfg(test)]
-use codex_mcp::qualified_mcp_tool_name_prefix;
 use codex_otel::RuntimeMetricsSummary;
 use codex_protocol::account::PlanType;
 use codex_protocol::approvals::ExecPolicyAmendment;
@@ -78,8 +74,6 @@ use codex_protocol::plan_tool::StepStatus;
 use codex_protocol::plan_tool::UpdatePlanArgs;
 use codex_protocol::user_input::TextElement;
 use codex_utils_absolute_path::AbsolutePathBuf;
-#[cfg(test)]
-use codex_utils_cli::format_env_display;
 use ratatui::prelude::*;
 #[cfg(test)]
 use ratatui::style::Color;
@@ -107,7 +101,7 @@ mod approvals;
 mod async_questions;
 mod async_replies;
 mod base;
-mod delegated_message;
+mod delivered_prompt;
 mod dynamic;
 mod exec;
 mod hook_cell;
@@ -129,7 +123,7 @@ pub(crate) use activity_details::ActivityDetails;
 pub(crate) use activity_preview::ActivityDisclosure;
 pub(crate) use approvals::*;
 pub(crate) use base::*;
-pub(crate) use delegated_message::DelegatedMessageCell;
+pub(crate) use delivered_prompt::DeliveredPromptCell;
 pub(crate) use dynamic::DynamicToolCallCell;
 pub(crate) use exec::*;
 pub(crate) use hook_cell::HookCell;
@@ -265,6 +259,12 @@ pub(crate) trait HistoryCell: std::fmt::Debug + Send + Sync + Any {
         }
     }
 
+    /// Pending rows can change after leaving the active tail. Native terminals
+    /// must wait for the final result before writing these rows to scrollback.
+    fn is_pending_tool(&self) -> bool {
+        false
+    }
+
     /// Output-free descriptions of individual tool invocations, in transcript order.
     fn tool_call_labels(&self) -> Vec<String> {
         Vec::new()
@@ -303,6 +303,11 @@ pub(crate) trait HistoryCell: std::fmt::Debug + Send + Sync + Any {
             HistoryRenderMode::Rich => self.display_hyperlink_lines(width),
             HistoryRenderMode::Raw => plain_hyperlink_lines(self.live_raw_lines()),
         }
+    }
+
+    /// Render a permanent entry in terminal-owned scrollback.
+    fn scrollback_lines(&self, width: u16, mode: HistoryRenderMode) -> Vec<HyperlinkLine> {
+        self.display_hyperlink_lines_for_mode(width, mode)
     }
 
     /// Returns the number of viewport rows needed to render this cell.

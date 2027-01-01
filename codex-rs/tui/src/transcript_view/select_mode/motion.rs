@@ -24,8 +24,16 @@ impl TranscriptView {
         let cursor = mode.cursor(selection);
         let snapshot = self.snapshot_cells();
         let cells = snapshot.as_deref().unwrap_or(cells);
+        if let Some(mark) = mode.mark
+            && let Scope::Block(block) = mark.scope
+        {
+            self.move_block(cells, mark, block, motion);
+            return;
+        }
         let next = match motion {
-            _ if let Some((mark, table)) = mode.mark.and_then(|mark| Some((mark, mark.table?))) => {
+            _ if let Some((mark, table)) =
+                mode.mark.and_then(|mark| Some((mark, mark.table()?))) =>
+            {
                 if table.kind == TableMarkKind::Cells {
                     self.move_select_table(cells, mode, mark, motion);
                     return;
@@ -77,7 +85,9 @@ impl TranscriptView {
             }
             CursorMotion::Beginning | CursorMotion::End => {
                 mode.preferred_column = None;
-                if matches!(motion, CursorMotion::Beginning) && self.history.has_unloaded_history()
+                if matches!(motion, CursorMotion::Beginning)
+                    && !self.has_dot_focus()
+                    && self.history.has_unloaded_history()
                 {
                     self.jump_to_beginning(cells);
                 }
@@ -88,6 +98,10 @@ impl TranscriptView {
             self.select_mode = Some(mode);
             return;
         };
+        if self.dot_focus.is_some() && cursor.key != next.key {
+            return;
+        }
+
         if let Some(mark) = &mut mode.mark {
             mark.active = next;
             mark.active_edges = None;
@@ -188,7 +202,7 @@ impl TranscriptView {
         Some(cursor)
     }
 
-    fn move_select_word(
+    pub(super) fn move_select_word(
         &mut self,
         cells: &[Arc<dyn HistoryCell>],
         cursor: Anchor,
@@ -247,7 +261,7 @@ impl TranscriptView {
         }
     }
 
-    fn move_select_line(
+    pub(super) fn move_select_line(
         &mut self,
         cells: &[Arc<dyn HistoryCell>],
         cursor: Anchor,
@@ -281,9 +295,17 @@ impl TranscriptView {
         cells: &[Arc<dyn HistoryCell>],
         end: bool,
     ) -> Option<Anchor> {
-        let count = cells.len() + usize::from(self.layout(cells, cells.len()).is_some());
-        let mut index = if end { count.checked_sub(1)? } else { 0 };
-        loop {
+        let mut entries = if let Some(focus) = &self.dot_focus {
+            let index = focus.index_in(cells)?;
+            index..index + 1
+        } else {
+            0..cells.len() + usize::from(self.layout(cells, cells.len()).is_some())
+        };
+        while let Some(index) = if end {
+            entries.next_back()
+        } else {
+            entries.next()
+        } {
             let layout = self.layout(cells, index)?;
             let offset = if end {
                 selectable_graphemes(layout.text())
@@ -302,15 +324,8 @@ impl TranscriptView {
                     row_bias: 0,
                 });
             }
-            if end {
-                index = index.checked_sub(1)?;
-            } else {
-                index += 1;
-                if index >= count {
-                    return None;
-                }
-            }
         }
+        None
     }
 
     pub(in crate::transcript_view) fn sync_select_range(&mut self, cells: &[Arc<dyn HistoryCell>]) {
@@ -319,7 +334,11 @@ impl TranscriptView {
         };
         let snapshot = self.snapshot_cells();
         let cells = snapshot.as_deref().unwrap_or(cells);
-        if let Some(table) = mark.table {
+        if let Scope::Block(block) = mark.scope {
+            self.sync_block_range(cells, mark, block);
+            return;
+        }
+        if let Some(table) = mark.table() {
             self.sync_select_table(cells, mark, table);
             return;
         }

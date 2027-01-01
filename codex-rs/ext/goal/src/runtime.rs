@@ -3,6 +3,7 @@ use std::sync::Weak;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 
+use codex_core::CodexThread;
 use codex_core::StartIfIdleSubmission;
 use codex_core::ThreadManager;
 use codex_core::TurnStartOptions;
@@ -141,14 +142,19 @@ impl GoalRuntimeHandle {
         self.inner.root_accounting_state.clone()
     }
 
+    pub(crate) async fn live_thread(&self) -> Option<Arc<CodexThread>> {
+        self.inner
+            .thread_manager
+            .upgrade()?
+            .get_thread(self.thread_id())
+            .await
+            .ok()
+    }
+
     pub(crate) async fn clear_pending_turn_start_options(&self) {
-        let Some(thread_manager) = self.inner.thread_manager.upgrade() else {
-            return;
-        };
-        let Ok(thread) = thread_manager.get_thread(self.inner.thread_id).await else {
-            return;
-        };
-        thread.thread_extension_data().remove::<TurnStartOptions>();
+        if let Some(thread) = self.live_thread().await {
+            thread.thread_extension_data().remove::<TurnStartOptions>();
+        }
     }
 
     pub(crate) async fn goal_state_permit(&self) -> Result<SemaphorePermit<'_>, String> {
@@ -200,7 +206,10 @@ impl GoalRuntimeHandle {
             .as_ref()
             .is_some_and(|previous_goal| previous_goal.goal_id != goal.goal_id);
         if previous_goal.is_none() || replaced_existing_goal {
-            self.inner.metrics.record_created();
+            self.inner
+                .metrics
+                .record_external_created(&self.inner.thread_manager, self.inner.thread_id)
+                .await;
             self.inner
                 .analytics
                 .created(&goal, GoalEventAttribution::NoTurn);
@@ -451,11 +460,7 @@ impl GoalRuntimeHandle {
             return Ok(());
         }
 
-        let Some(thread_manager) = self.inner.thread_manager.upgrade() else {
-            tracing::debug!("skipping goal continuation because thread manager is unavailable");
-            return Ok(());
-        };
-        let Ok(thread) = thread_manager.get_thread(self.inner.thread_id).await else {
+        let Some(thread) = self.live_thread().await else {
             tracing::debug!("skipping goal continuation because live thread is unavailable");
             return Ok(());
         };
@@ -486,7 +491,7 @@ impl GoalRuntimeHandle {
         );
 
         match thread
-            .start_turn_if_idle(request.on_start(TurnStartOptions {
+            .start_goal_turn_if_idle(request.on_start(TurnStartOptions {
                 turn_trigger: Some("goal".to_string()),
                 ..start_options
             }))

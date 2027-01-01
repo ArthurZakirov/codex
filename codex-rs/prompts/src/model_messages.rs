@@ -9,6 +9,8 @@ use codex_protocol::openai_models::IndirectDescriptionPrefixes;
 use codex_protocol::openai_models::McpResourceToolMessages;
 use codex_protocol::openai_models::ModelInfo;
 use codex_protocol::openai_models::ModelMessages;
+use codex_protocol::openai_models::PersistentTurnBudget;
+use codex_protocol::openai_models::ToolDescriptionPrefixes;
 use codex_protocol::openai_models::ToolMessage;
 use permissions::ResolvedApprovalMessages;
 use permissions::ResolvedPermissionMessages;
@@ -64,6 +66,8 @@ const REMINDER_MESSAGE_TEMPLATE: &str = concat!(
 const PERSISTENT_INSTRUCTIONS: &str = include_str!("../templates/persistent_mode.md");
 const CONTENT_FILTER_GUIDANCE: &str = "Your previous response was blocked by a content filter. Do not treat this as a transient failure or try to reproduce or work around the blocked content through repeated attempts, altered formatting, splitting, encoding, tools, subagents, or later wakes. Briefly explain the limitation and offer a permitted alternative. Continue unrelated authorized work.";
 const MAX_CONTENT_FILTER_GUIDANCE_BYTES: usize = 512;
+const MAX_ASYNC_COMPACTION_MESSAGE_BYTES: usize = 512;
+const DEFAULT_DESCRIPTION_PREFIX_BUDGET_BYTES: usize = 512;
 
 /// Resolves model-owned text from catalog overrides or bundled defaults, one family at a time.
 ///
@@ -134,6 +138,7 @@ impl<'a> ResolvedModelMessages<'a> {
         ResolvedMultiAgentMessages::new(
             self.catalog_messages
                 .and_then(|messages| messages.multi_agent.as_ref()),
+            codex_protocol::protocol::MultiAgentVersion::V2,
         )
     }
 
@@ -186,6 +191,15 @@ impl<'a> ResolvedModelMessages<'a> {
             .and_then(|messages| messages.confirmation_policies.as_ref())
     }
 
+    /// Selects overrides for the freeform asynchronous message tool.
+    pub fn send_message_to_user_async(self) -> Option<&'a ToolMessage> {
+        self.catalog_messages?
+            .tools
+            .as_ref()?
+            .send_message_to_user_async
+            .as_ref()
+    }
+
     /// Resolves the asynchronous user-input tool description.
     pub fn request_user_input_async_description(&self) -> &'a str {
         self.catalog_messages
@@ -233,6 +247,39 @@ impl<'a> ResolvedModelMessages<'a> {
             .as_ref()
     }
 
+    /// Bound the selected model's configured prefix text before resolving tool availability.
+    pub fn validate_description_prefix_budget(&self) -> Result<(), String> {
+        let Some(tools) = self
+            .catalog_messages
+            .and_then(|messages| messages.tools.as_ref())
+        else {
+            return Ok(());
+        };
+        let indirect = tools.indirect_description_prefixes.as_ref();
+        let bytes: usize = [
+            tools
+                .functions_namespace_functions_description_prefixes
+                .as_ref(),
+            indirect.and_then(|prefixes| prefixes.namespaces.as_ref()),
+            indirect.and_then(|prefixes| prefixes.builtin_tool_namespaces.as_ref()),
+            indirect.and_then(|prefixes| prefixes.mcp_servers.as_ref()),
+        ]
+        .into_iter()
+        .flatten()
+        .flat_map(|map| map.values())
+        .map(|prefix| prefix.trim().len())
+        .sum();
+        let limit = tools
+            .description_prefix_budget_bytes
+            .unwrap_or(DEFAULT_DESCRIPTION_PREFIX_BUDGET_BYTES);
+        if bytes > limit {
+            return Err(format!(
+                "Model catalog tool description prefixes total {bytes} UTF-8 bytes, exceeding description_prefix_budget_bytes ({limit})"
+            ));
+        }
+        Ok(())
+    }
+
     /// Selects indirect tool guidance; tool rendering owns namespace mapping and normalization.
     pub fn indirect_description_prefixes(&self) -> Option<&'a IndirectDescriptionPrefixes> {
         self.catalog_messages?
@@ -245,7 +292,7 @@ impl<'a> ResolvedModelMessages<'a> {
     /// Selects per-function guidance restricted to the default `functions` namespace.
     pub fn functions_namespace_functions_description_prefixes(
         &self,
-    ) -> Option<&'a std::collections::BTreeMap<String, String>> {
+    ) -> Option<&'a ToolDescriptionPrefixes> {
         self.catalog_messages?
             .tools
             .as_ref()?
@@ -277,11 +324,26 @@ impl<'a> ResolvedModelMessages<'a> {
         self.code_mode()?.wait.as_ref()?.parameters.as_deref()
     }
 
+    pub fn persistent_turn_budget(&self) -> Option<&'a PersistentTurnBudget> {
+        self.catalog_messages?.persistent_turn_budget.as_ref()
+    }
+
     /// Resolves persistent-mode instructions without deciding whether the mode is active.
     pub fn persistent_instructions(&self) -> &'a str {
         self.catalog_messages
             .and_then(|messages| messages.persistent_instructions.as_deref())
             .unwrap_or(PERSISTENT_INSTRUCTIONS)
+    }
+
+    /// Frame an async continuation only when both literal messages are usable.
+    pub fn async_compaction_framing(&self) -> Option<(&'a str, &'a str)> {
+        let messages = self.catalog_messages?.async_compaction.as_ref()?;
+        let before = messages.before_suffix.as_deref()?;
+        let after = messages.after_suffix.as_deref()?;
+        [before, after]
+            .into_iter()
+            .all(|text| text.len() <= MAX_ASYNC_COMPACTION_MESSAGE_BYTES && !text.trim().is_empty())
+            .then_some((before, after))
     }
 
     /// Resolves bounded recovery guidance, falling back without truncating instructions.

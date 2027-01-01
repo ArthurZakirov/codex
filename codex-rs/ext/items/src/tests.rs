@@ -1,5 +1,6 @@
 use pretty_assertions::assert_eq;
 use serde_json::json;
+use std::sync::Arc;
 use ts_rs::TS;
 
 use super::ExtensionItem;
@@ -9,7 +10,7 @@ use super::image_generation::ImageGenerationItem;
 use super::sleep::SleepItem;
 use super::web_search::WebSearchAction;
 use super::web_search::WebSearchItem;
-use codex_utils_absolute_path::AbsolutePathBuf;
+use codex_utils_path_uri::LegacyAppPathString;
 
 fn completed_image_generation_item() -> ExtensionItem {
     ExtensionItem::ImageGeneration(ImageGenerationItem {
@@ -17,7 +18,7 @@ fn completed_image_generation_item() -> ExtensionItem {
         status: "completed".to_string(),
         revised_prompt: Some("A blue square".to_string()),
         image: GeneratedImageRef::Inline {
-            result: "cG5n".to_string(),
+            result: Arc::from("cG5n"),
         },
         transparent_background: None,
         failure: None,
@@ -25,6 +26,7 @@ fn completed_image_generation_item() -> ExtensionItem {
         input_images: Vec::new(),
         imagegen_request_id: None,
         generation_id: None,
+        image_metadata: Default::default(),
     })
 }
 
@@ -75,6 +77,28 @@ fn image_generation_item_preserves_stable_wire_shape() {
     );
 }
 
+#[test]
+fn image_generation_metadata_survives_persistence() {
+    let base = serde_json::to_value(completed_image_generation_item()).expect("serialize item");
+    let mut value = base.clone();
+    value["imageMetadata"] = json!({
+        "entries": [{"name": "first", "value": 1.5}],
+        "futureKey": {"nestedKey": [null, false, 0]},
+    });
+    let item: ExtensionItem = serde_json::from_value(value.clone()).expect("read extended item");
+    assert_eq!(
+        serde_json::to_value(item).expect("persist extended item"),
+        value
+    );
+
+    for malformed in [json!({}), json!(null), json!("bad"), json!([])] {
+        value["imageMetadata"] = malformed;
+        let item: ExtensionItem =
+            serde_json::from_value(value.clone()).expect("read completed image");
+        assert_eq!(serde_json::to_value(item).expect("persist image"), base);
+    }
+}
+
 /// Transitional rollouts containing both fields must retain the durable file reference.
 #[test]
 fn image_generation_item_reads_transitional_file_wire_shape() {
@@ -91,6 +115,7 @@ fn image_generation_item_reads_transitional_file_wire_shape() {
         input_images: Vec::new(),
         imagegen_request_id: None,
         generation_id: None,
+        image_metadata: Default::default(),
     });
 
     assert_eq!(
@@ -137,9 +162,7 @@ fn image_generation_input_images_survive_serialization() {
     let ExtensionItem::ImageGeneration(mut image) = completed_image_generation_item() else {
         panic!("expected image-generation item");
     };
-    let path = AbsolutePathBuf::current_dir()
-        .expect("absolute cwd")
-        .join("reference.png");
+    let path = LegacyAppPathString::from_string(r"C:\art\reference.png");
     image.input_images = vec![ImageGenerationInputImage {
         path: path.clone(),
         sha256: "ab".repeat(32),

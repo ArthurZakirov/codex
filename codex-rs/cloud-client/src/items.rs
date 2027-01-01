@@ -12,6 +12,7 @@ use crate::transcript::required;
 use crate::transcript_wire::Envelope;
 use crate::transcript_wire::SelectedMessages;
 use crate::transcript_wire::merge_messages;
+use prost::Message;
 use std::fmt;
 
 /// Lifecycle identity and timestamp for a typed item event.
@@ -35,6 +36,7 @@ pub enum ItemSummary {
         text: String,
         phase: Option<AgentMessagePhase>,
         questions: Option<Vec<AgentQuestion>>,
+        file_environment: Option<MessageFileEnvironment>,
     },
     Reasoning {
         id: String,
@@ -47,6 +49,14 @@ pub enum ItemSummary {
         changes: Vec<FileUpdate>,
         status: ItemStatus,
     },
+}
+
+/// Paths use the originating computer's conventions and confer no file access.
+#[derive(Clone, PartialEq, Eq)]
+pub struct MessageFileEnvironment {
+    pub environment_id: String,
+    pub workspace_roots: Vec<String>,
+    pub cwd: Option<String>,
 }
 
 /// Phase explicitly supplied in a native agent message.
@@ -134,6 +144,7 @@ macro_rules! redacted_debug {
 redacted_debug!(
     ItemLifecycle,
     ItemSummary,
+    MessageFileEnvironment,
     AgentQuestion,
     CommandSummary,
     CommandAction
@@ -231,6 +242,17 @@ pub(crate) fn summary(item: wire::Item) -> Result<Option<ItemSummary>, DecodeFai
                         };
                         UserMessageInput::Image { image, detail }
                     }
+                    Some(crate::turns_wire::Value::Mention(bytes)) => {
+                        // Keep an undecodable mention local to this item in history and live events.
+                        let Ok(crate::turns_wire::Mention {
+                            name: Some(name),
+                            path: Some(path),
+                        }) = crate::turns_wire::Mention::decode(bytes.as_slice())
+                        else {
+                            return Ok(None);
+                        };
+                        UserMessageInput::Mention { name, path }
+                    }
                     _ => return Ok(None),
                 };
                 content.push(input);
@@ -244,6 +266,14 @@ pub(crate) fn summary(item: wire::Item) -> Result<Option<ItemSummary>, DecodeFai
         Some(wire::Value::AgentMessage(value)) => ItemSummary::AgentMessage {
             id: required(value.id)?,
             text: required(value.text)?,
+            // An incomplete file location must not hide the reply itself.
+            file_environment: value.file_environment.and_then(|location| {
+                Some(MessageFileEnvironment {
+                    environment_id: location.environment_id?,
+                    workspace_roots: location.workspace_roots?.values,
+                    cwd: location.cwd,
+                })
+            }),
             phase: match value.phase.and_then(|phase| phase.value) {
                 Some(wire::MessagePhaseValue::Commentary(1)) => Some(AgentMessagePhase::Commentary),
                 Some(wire::MessagePhaseValue::FinalAnswer(1)) => {

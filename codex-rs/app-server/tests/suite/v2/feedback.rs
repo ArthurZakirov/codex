@@ -1,15 +1,236 @@
+use std::io::Write;
 use std::time::Duration;
 
 use anyhow::Result;
 use app_test_support::TestAppServer;
+use app_test_support::create_fake_rollout;
+use app_test_support::rollout_path;
 use codex_app_server_protocol::RequestId;
 use pretty_assertions::assert_eq;
 use serde_json::json;
+use tempfile::TempDir;
 use tokio::io::AsyncBufReadExt;
 use tokio::io::AsyncWriteExt;
 use tokio::io::BufReader;
 use tokio::net::TcpListener;
 use tokio::time::timeout;
+
+#[tokio::test]
+async fn feedback_shares_the_reported_turn_and_context_for_the_selected_workspace() -> Result<()> {
+    use core_test_support::responses;
+    use core_test_support::runtime_auth;
+    use serde_json::Value;
+    use wiremock::Mock;
+    use wiremock::ResponseTemplate;
+
+    if std::env::var_os(runtime_auth::PROBE_SERVER).is_some() {
+        let home = tempfile::tempdir()?;
+        std::fs::write(
+            home.path().join("config.toml"),
+            r#"chatgpt_base_url = "https://chatgpt.com/backend-api"
+model_provider = "other"
+model_providers.other.name = "Other"
+"#,
+        )?;
+        app_test_support::write_chatgpt_auth(
+            home.path(),
+            app_test_support::ChatGptAuthFixture::new("customer-token")
+                .account_id("account-123")
+                .chatgpt_user_id("user-123")
+                .plan_type("plus"),
+            codex_config::types::AuthCredentialsStoreMode::File,
+        )?;
+        let mut app = TestAppServer::builder()
+            .with_codex_home(home.path())
+            .with_env_overrides(app_test_support::CLEARED_OPENAI_AUTH_ENV)
+            .build_initialized()
+            .await?;
+        let params = serde_json::from_value(json!({"modelProvider": "openai"}))?;
+        let thread = app.start_thread(params).await?.thread;
+        let mut turns = Vec::new();
+        for text in ["First", "Second", "Third"] {
+            let params = serde_json::from_value(json!({
+                "threadId": thread.id, "input": [{"type": "text", "text": text}]
+            }))?;
+            turns.push(
+                app.start_turn_and_wait_for_completion(params)
+                    .await?
+                    .turn
+                    .id,
+            );
+        }
+        let selected = turns[1].replace('-', "").to_ascii_uppercase();
+        let id = app
+            .send_raw_request(
+                "thread/fork",
+                Some(json!({
+                    "threadId": thread.id, "modelProvider": "openai"
+                })),
+            )
+            .await?;
+        let fork: codex_app_server_protocol::ThreadForkResponse = app.read_response(id).await?;
+        let absent = uuid::Uuid::new_v4().to_string();
+        let workspace = Some("account-123");
+        for (thread_id, pin, workspace, include_logs) in [
+            (&thread.id, &turns[2], None, true),
+            (&thread.id, &turns[2], workspace, false),
+            (&thread.id, &turns[2], Some("other-account"), true),
+            (&fork.thread.id, &selected, workspace, true),
+            (&thread.id, &absent, workspace, true),
+            (&thread.id, &selected, workspace, true),
+        ] {
+            let mut upload = json!({
+                "classification": "bug", "includeLogs": include_logs, "reason": "Second reply",
+                "threadId": thread_id, "tags": {"turn_id": pin},
+            });
+            if let Some(workspace) = workspace {
+                upload["modelRequestShare"] = json!({
+                    "userId": "user-123", "chatgptAccountId": workspace
+                });
+            }
+            let id = app
+                .send_raw_request("feedback/upload", Some(upload))
+                .await?;
+            app.read_response::<Value>(id).await?;
+        }
+        return Ok(());
+    }
+
+    let server = responses::start_sse_server().await;
+    app_test_support::mount_workspace_routing(&server).await;
+    let reply = app_test_support::create_final_assistant_message_sse_response("Done")?;
+    let model = responses::mount_sse_sequence(&server, vec![reply; 3]).await;
+    Mock::given(wiremock::matchers::path_regex("^/api/[0-9]+/envelope/$"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&server)
+        .await;
+    let grant = Mock::given(wiremock::matchers::path("/backend-api/wham/feedback/share"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(1)
+        .mount_as_scoped(&server)
+        .await;
+    runtime_auth::run_harness_through_proxy(
+        &server,
+        "suite::v2::feedback::feedback_shares_the_reported_turn_and_context_for_the_selected_workspace",
+        /*realtime_target*/ None,
+    )
+    .await?;
+
+    let mut turn_ids = Vec::new();
+    let request = &grant.received_requests().await[0];
+    assert_eq!(request.headers["chatgpt-account-id"], "account-123");
+    let posted: Value = request.body_json()?;
+    for request in model.requests() {
+        let metadata: Value =
+            serde_json::from_str(&request.header("x-codex-turn-metadata").unwrap())?;
+        assert_eq!(posted["thread_id"], metadata["thread_id"]);
+        turn_ids.push(metadata["turn_id"].clone());
+    }
+    assert_eq!(posted.as_object().unwrap().len(), 4);
+    assert!(posted["report_id"].is_string());
+    assert_eq!(posted["session_id"], posted["thread_id"]);
+    assert_eq!(turn_ids.len(), 3);
+    assert_eq!(posted["turn_ids"], json!(turn_ids[..2]));
+    Ok(())
+}
+
+#[tokio::test]
+async fn feedback_reports_cot_removal_from_latest_completed_sampling_request() -> Result<()> {
+    use core_test_support::responses;
+
+    let server = responses::start_mock_server().await;
+    let removed =
+        json!([{"type":"reasoning", "id":"rs-1", "action":"removed", "reason":"prefix_mismatch"}]);
+    let streams = [
+        ("drop", Some(removed.clone())),
+        ("replayed", Some(removed.clone())),
+        ("tool", Some(removed.clone())),
+        ("clean", Some(json!([]))),
+        ("unreported", None),
+        ("before_compaction", Some(removed.clone())),
+        ("summary", Some(removed.clone())),
+        ("after", Some(removed)),
+    ]
+    .into_iter()
+    .map(|(id, transformations)| {
+        let mut completed = responses::ev_completed(id);
+        if let Some(transformations) = transformations {
+            completed["response"]["input_transformations"] = transformations;
+        }
+        // The tool call and clean final response belong to the same user turn.
+        let output = if id == "tool" {
+            responses::ev_function_call("call", "unknown_test_tool", "{}")
+        } else {
+            responses::ev_assistant_message(&format!("msg-{id}"), id)
+        };
+        responses::sse(vec![output, completed])
+    })
+    .collect();
+    responses::mount_sse_sequence(&server, streams).await;
+    let home = tempfile::tempdir()?;
+    app_test_support::MockResponsesConfig::new(&server.uri()).write(home.path())?;
+    app_test_support::write_models_cache(home.path()).await?;
+    let mut app = TestAppServer::builder()
+        .with_codex_home(home.path())
+        .build_initialized()
+        .await?;
+    let thread = app.start_thread(Default::default()).await?.thread;
+    for (step, expected) in [
+        ("drop", Some("true")),
+        ("replayed", Some("true")),
+        ("tool_then_clean", Some("false")),
+        ("unreported", None),
+        ("before_compaction", Some("true")),
+        ("compact", None),
+        ("after", Some("true")),
+        ("resume", None),
+    ] {
+        let mut params = json!({"threadId": thread.id});
+        let method = match step {
+            "compact" => "thread/compact/start",
+            "resume" => {
+                app.shutdown_gracefully().await?;
+                app = TestAppServer::builder()
+                    .with_codex_home(home.path())
+                    .build_initialized()
+                    .await?;
+                "thread/resume"
+            }
+            text => {
+                params["input"] = json!([{"type": "text", "text": text}]);
+                "turn/start"
+            }
+        };
+        let id = app.send_raw_request(method, Some(params)).await?;
+        app.read_response::<serde_json::Value>(id).await?;
+        if matches!(method, "turn/start" | "thread/compact/start") {
+            app.read_stream_until_notification_message("turn/completed")
+                .await?;
+        }
+
+        let destination = home.path().join(format!("{step}.zip"));
+        let id = app
+            .send_raw_request(
+                "feedback/save",
+                Some(json!({
+                    "classification": "bad_result",
+                    "threadId": thread.id,
+                    "tags": {"cot_removed": "untrusted"},
+                    "savePath": destination,
+                })),
+            )
+            .await?;
+        app.read_response::<serde_json::Value>(id).await?;
+        let mut archive = zip::ZipArchive::new(std::fs::File::open(destination)?)?;
+        let report: serde_json::Value = serde_json::from_reader(archive.by_name("report.json")?)?;
+        assert_eq!(
+            report["tags"].get("cot_removed").cloned(),
+            expected.map(serde_json::Value::from),
+            "after {step}"
+        );
+    }
+    Ok(())
+}
 
 #[tokio::test]
 async fn feedback_upload_limits_concurrency_and_releases_failed_uploads() -> Result<()> {
@@ -393,6 +614,56 @@ async fn feedback_upload_recovers_persisted_evidence_and_reports_sqlite_failures
     Ok(())
 }
 
+#[tokio::test]
+async fn feedback_includes_the_in_memory_guardian_board_only_with_logs() -> Result<()> {
+    use serde_json::Value;
+
+    let mut app = TestAppServer::builder()
+        .with_args(&[
+            "-c",
+            "features.guardianv3.enabled=true",
+            "-c",
+            "features.guardianv3.message_board_in_memory=true",
+        ])
+        .build_initialized()
+        .await?;
+    let thread = app.start_thread(Default::default()).await?.thread;
+    let output = tempfile::tempdir()?;
+    for include_logs in [false, true] {
+        let destination = output.path().join(format!("feedback-{include_logs}.zip"));
+        let request = app
+            .send_raw_request(
+                "feedback/save",
+                Some(json!({
+                    "classification": "bug",
+                    "threadId": thread.id,
+                    "savePath": destination,
+                    "includeLogs": include_logs,
+                })),
+            )
+            .await?;
+        let _: Value = app.read_response(request).await?;
+        let mut archive = zip::ZipArchive::new(std::fs::File::open(destination)?)?;
+        let manifest: Vec<Value> = serde_json::from_reader(archive.by_name("manifest.json")?)?;
+        let attachment = manifest
+            .iter()
+            .find(|item| item["filename"] == "guardian-message-board.json");
+        if !include_logs {
+            assert!(attachment.is_none());
+            continue;
+        }
+        let attachment = attachment.expect("Guardian board attachment");
+        assert_eq!(attachment["contentType"], "application/json");
+        let entry = attachment["entry"].as_str().expect("archive path");
+        let board: Value = serde_json::from_reader(archive.by_name(entry)?)?;
+        assert_eq!(
+            board,
+            json!({"type": "board", "root_thread_id": thread.id, "shadow": false, "channels": []})
+        );
+    }
+    Ok(())
+}
+
 /// Disabling uploads still permits local ZIPs, with invalid paths and collisions leaving existing files intact.
 #[tokio::test]
 async fn feedback_save_is_local_and_never_overwrites() -> Result<()> {
@@ -649,5 +920,102 @@ async fn feedback_save_handles_rollout_materialization() -> Result<()> {
             .await
             .is_err()
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn feedback_save_bundles_explicit_rollout_images_without_automatic_logs() -> Result<()> {
+    use std::io::Read;
+    use std::path::Path;
+
+    let home = TempDir::new()?;
+    let mut app_server = TestAppServer::builder()
+        .with_codex_home(home.path())
+        .build_initialized_with_timeout(Duration::from_secs(/*secs*/ 60))
+        .await?;
+    let timestamp = "2026-07-24T00-00-00";
+    let thread_id = create_fake_rollout(
+        home.path(),
+        timestamp,
+        "2026-07-24T00:00:00Z",
+        "explicit feedback attachment",
+        /*model_provider*/ None,
+        /*git_info*/ None,
+    )?;
+    let rollout = rollout_path(home.path(), timestamp, &thread_id);
+    let owner = codex_rollout::rollout_image_owner(&rollout).await?;
+    let mut image_line = codex_rollout::decode_rollout_line(json!({
+        "timestamp": "2026-07-24T00:00:01Z", "type": "response_item",
+        "payload": {"type": "message", "role": "user", "content": [
+            {"type": "input_image", "image_url": "data:image/png;base64,aW1hZ2U="}
+        ]}
+    }))?;
+    codex_rollout::externalize_rollout_images(
+        home.path(),
+        owner,
+        std::slice::from_mut(&mut image_line.item),
+    )
+    .await?;
+    writeln!(
+        std::fs::OpenOptions::new().append(true).open(&rollout)?,
+        "{}",
+        codex_rollout::encode_rollout_line(&image_line)?
+    )?;
+    let persisted = std::fs::read(&rollout)?;
+    let binary = home.path().join("explicit-feedback.bin");
+    std::fs::write(&binary, [0xff, 0x00, 0x80])?;
+
+    let mut save =
+        async |name: &str| -> Result<std::collections::BTreeMap<std::ffi::OsString, Vec<u8>>> {
+            let path = home.path().join(name);
+            let request = app_server
+                .send_raw_request(
+                    "feedback/save",
+                    Some(json!({
+                        "classification": "bug", "includeLogs": false,
+                        "extraLogFiles": [binary, rollout], "savePath": path,
+                    })),
+                )
+                .await?;
+            app_server
+                .read_stream_until_response_message(RequestId::Integer(request))
+                .await?;
+            let mut zip = zip::ZipArchive::new(std::fs::File::open(path)?)?;
+            let mut files = std::collections::BTreeMap::new();
+            for index in 0..zip.len() {
+                let mut entry = zip.by_index(index)?;
+                let name = Path::new(entry.name()?.as_ref())
+                    .file_name()
+                    .unwrap()
+                    .to_owned();
+                let mut bytes = Vec::new();
+                entry.read_to_end(&mut bytes)?;
+                files.insert(name, bytes);
+            }
+            Ok(files)
+        };
+    let files = save("feedback.zip").await?;
+    assert_eq!(files[rollout.file_name().unwrap()], persisted);
+    assert_eq!(files[binary.file_name().unwrap()], [0xff, 0x00, 0x80]);
+    let db_file = home.path().join("export.sqlite");
+    let images = std::ffi::OsStr::new(codex_feedback::ROLLOUT_IMAGES_FILENAME);
+    std::fs::write(&db_file, &files[images])?;
+    let db = codex_state::rollout_images::standalone_config(home.path())?
+        .open_read_only_pool(&db_file, /*busy_timeout*/ None)
+        .await?;
+    let payload: Vec<u8> = sqlx::query_scalar("SELECT bytes FROM images JOIN image_owners USING(digest) WHERE thread_id = ? AND session_id = ?")
+        .bind(owner.thread_id.to_string()).bind(owner.session_id.to_string()).fetch_one(&db).await?;
+    assert_eq!(payload, b"image");
+    db.close().await;
+
+    std::fs::rename(
+        codex_rollout::image_db_path(home.path()),
+        home.path().join("missing-images"),
+    )?;
+    let files = save("incomplete.zip").await?;
+    assert_eq!(files[rollout.file_name().unwrap()], persisted);
+    assert!(!files.contains_key(images));
+    let note = &files[std::ffi::OsStr::new(codex_feedback::ROLLOUT_IMAGE_OMISSIONS_FILENAME)];
+    assert!(std::str::from_utf8(note)?.contains(rollout.file_name().unwrap().to_str().unwrap()));
     Ok(())
 }

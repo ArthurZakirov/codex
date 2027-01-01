@@ -38,6 +38,7 @@ async fn local_compaction_retries_preserve_instructions_and_tool_metadata(
         Vec::new(),
         move |config| {
             config.model = Some("gpt-5.2".to_string());
+            config.compact_prompt = Some("Summarize the conversation.".to_string());
             config.model_provider = provider;
             config.model_provider.supports_websockets = false;
             config
@@ -96,9 +97,10 @@ async fn local_compaction_retries_preserve_instructions_and_tool_metadata(
     let recorder = &session.services.executed_tool_calls;
     recorder.start_cell(&cell, "exec");
     recorder.record_tool_call(
+        &session,
         &ToolCall {
             tool_name: ToolName::plain("nested_tool"),
-            call_id: "nested".to_string(),
+            call_id: "nested".into(),
             payload: ToolPayload::Function {
                 arguments: "{}".to_string(),
             },
@@ -181,15 +183,7 @@ async fn local_compaction_retries_preserve_instructions_and_tool_metadata(
             .await?,
     );
     // OpenAI identity keeps the client from removing passthrough for compatibility.
-    run_compact_task(
-        Arc::clone(&session),
-        step,
-        world_state,
-        vec![ResolvedUserInput::text(
-            "Summarize the conversation.".to_string(),
-        )],
-    )
-    .await?;
+    run_compact_task(Arc::clone(&session), step, world_state).await?;
 
     let requests = mock.requests();
     assert_eq!(
@@ -205,6 +199,7 @@ async fn local_compaction_retries_preserve_instructions_and_tool_metadata(
     );
     for request in &requests {
         assert!(request.inputs_of_type("compaction_trigger").is_empty());
+        assert!(request.has_content_kinds(&["compaction.prompt"]));
         assert_eq!(
             request.custom_tool_call_output("exec"),
             serde_json::to_value(&expected_code_mode_output)?,
@@ -273,6 +268,7 @@ fn compacted_user_message<'a>(text: &str, original: &'a ResponseItem) -> Compact
 
 fn compact_items(items: &[ResponseItemEnvelope], summary: &str) -> Vec<ResponseItemEnvelope> {
     build_compacted_history_with_limit(
+        &Default::default(),
         items,
         summary,
         COMPACT_USER_MESSAGE_MAX_TOKENS,
@@ -356,7 +352,7 @@ fn content_items_to_text_joins_non_empty_segments() {
 fn content_items_to_text_ignores_image_only_content() {
     let items = vec![ContentItem::InputImage {
         image: ImageReference::Inline {
-            image_url: "file://image.png".to_string(),
+            image_url: Arc::from("file://image.png"),
         },
         detail: Some(DEFAULT_IMAGE_DETAIL),
     }];
@@ -586,6 +582,7 @@ fn build_token_limited_compacted_history_truncates_overlong_user_messages(
         .set_id(Some(ResponseItemId::with_suffix("msg", "long-user")));
     original.metadata = Some(CodexHarnessMetadata::default());
     let history = super::build_compacted_history_with_limit(
+        &Default::default(),
         std::slice::from_ref(&original),
         "SUMMARY",
         max_tokens,
@@ -662,6 +659,27 @@ fn build_token_limited_compacted_history_truncates_overlong_user_messages(
 }
 
 #[test]
+fn local_compaction_keeps_an_ordinary_user_beside_a_pinned_user() {
+    use codex_protocol::turn_input::InjectedResponseItem;
+    use codex_protocol::turn_input::ItemRetention;
+
+    let ordinary = ResponseItemEnvelope::new(user_message("abcd"));
+    let pin = ResponseItemEnvelope::from(InjectedResponseItem {
+        item: user_message("larger than the optional budget"),
+        retention: ItemRetention::AlwaysInThread,
+    });
+    let items = [ordinary.clone(), pin.clone()];
+    let compacted = build_compacted_history_with_limit(
+        &Default::default(),
+        &items,
+        "summary",
+        /*max_tokens*/ 1,
+        &FileAudioDurations::default(),
+    );
+    assert_eq!(&compacted[..2], &[ordinary, pin]);
+}
+
+#[test]
 fn build_token_limited_compacted_history_appends_summary_message() {
     let items = annotated(vec![user_message("first user message")]);
     let summary_text = "summary text";
@@ -694,7 +712,7 @@ fn build_compacted_history_preserves_user_message_passthrough_metadata(attribute
             {"type": "input_text", "text": "</image>"},
             {"type": "input_text", "text": "first user message"},
             {"type": "input_text", "text": "<audio>"},
-            {"type": "input_audio", "audio_url": "file://audio.wav"},
+            {"type": "input_audio", "file_id": "file-audio"},
             {"type": "input_text", "text": "</audio>"}
         ],
         "internal_chat_message_metadata_passthrough": {
@@ -708,9 +726,13 @@ fn build_compacted_history_preserves_user_message_passthrough_metadata(attribute
         }
     }))
     .unwrap();
+    let mut harness_metadata = CodexHarnessMetadata::default();
+    harness_metadata
+        .file_audio_transcripts
+        .insert("file-audio".to_string(), "discarded speech".into());
     let original = ResponseItemEnvelope {
         item: original,
-        metadata: Some(CodexHarnessMetadata::default()),
+        metadata: Some(harness_metadata),
     };
     let history = compact_items(std::slice::from_ref(&original), "summary text");
 

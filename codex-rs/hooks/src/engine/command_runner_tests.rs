@@ -117,6 +117,8 @@ async fn hook_shell_startup_does_not_stop_on_controlling_terminal() {
         matcher: None,
         timeout_sec: 2,
         status_message: None,
+        on_failure: Default::default(),
+        include_workspace_roots: false,
         additional_context_limit: Default::default(),
         source_path: AbsolutePathBuf::try_from(temp.path().join("hooks.json"))
             .expect("absolute hook configuration path")
@@ -222,6 +224,8 @@ async fn cmd_shell_runs_quoted_hook_command_path() {
         matcher: None,
         timeout_sec: 10,
         status_message: None,
+        on_failure: Default::default(),
+        include_workspace_roots: false,
         additional_context_limit: Default::default(),
         source_path: source_path.into(),
         source: HookSource::User,
@@ -273,6 +277,8 @@ async fn fast_exiting_hook_preserves_stdout_when_stdin_is_not_consumed() {
         matcher: None,
         timeout_sec: 10,
         status_message: None,
+        on_failure: Default::default(),
+        include_workspace_roots: false,
         additional_context_limit: Default::default(),
         source_path: source_path.into(),
         source: HookSource::User,
@@ -362,6 +368,8 @@ async fn command_hook_does_not_expose_configured_noise_auth_token() {
         matcher: None,
         timeout_sec: 10,
         status_message: None,
+        on_failure: Default::default(),
+        include_workspace_roots: false,
         additional_context_limit: Default::default(),
         source_path: source_path.into(),
         source: HookSource::User,
@@ -501,6 +509,8 @@ fn write_handler(temp: &TempDir, source: &str) -> ConfiguredHandler {
         matcher: None,
         timeout_sec: 10,
         status_message: None,
+        on_failure: Default::default(),
+        include_workspace_roots: false,
         additional_context_limit: Default::default(),
         source_path: AbsolutePathBuf::try_from(temp.path().join("hooks.json"))
             .expect("absolute test hook path")
@@ -522,6 +532,7 @@ async fn schedule(runtime: &CommandHookRuntime, handler: ConfiguredHandler, cwd:
         hook_entries: Default::default(),
         warnings: Arc::default(),
         required_load_errors: Arc::default(),
+        managed_layer_errors: Arc::default(),
         command_runtime: runtime.clone(),
         mcp_executor: mcp_executor(),
     };

@@ -58,19 +58,52 @@ fn memory_positive_status_requires_matching_head_and_unknown_full_status() {
 #[test]
 fn turn_metadata_keeps_the_exact_boundary_and_omits_an_overlong_remote() {
     let prefix = "https://example.invalid/";
-    let initial_len = metadata_with_remote(prefix)
-        .turn_metadata_json()
-        .unwrap()
-        .len();
-    let padding = "x".repeat(MAX_TURN_METADATA_BYTES - initial_len);
+    let mut sample = metadata_with_remote(prefix);
+    let original = sample.turn_metadata_json().unwrap();
+    sample.sampling_request_id = Some(uuid::Uuid::new_v4());
+    sample.predecessor_response_ids = Some(vec!["resp_11111111111111111111111111111111".into()]);
+    assert_eq!(
+        sample
+            .provider_turn_metadata_json(/*include_internal*/ false)
+            .unwrap(),
+        original
+    );
+    assert_eq!(
+        sample.compatibility_headers()[X_CODEX_TURN_METADATA_HEADER]
+            .to_str()
+            .unwrap(),
+        original
+    );
+
+    let padding = "x".repeat(MAX_TURN_METADATA_BYTES - original.len());
     let boundary_url = format!("{prefix}{padding}");
-    let boundary = metadata_with_remote(&boundary_url);
+    let mut boundary = metadata_with_remote(&boundary_url);
     let expected = to_ascii_json_string(&boundary.turn_metadata_payload()).unwrap();
     assert_eq!(expected.len(), MAX_TURN_METADATA_BYTES);
     assert_eq!(boundary.turn_metadata_json().unwrap(), expected);
+    // Drop the whole list first, then the sampling ID if it still cannot fit.
+    sample.predecessor_response_ids =
+        Some(vec!["resp_11111111111111111111111111111111".into(); 220]);
+    let reduced = sample
+        .provider_turn_metadata_json(/*include_internal*/ true)
+        .unwrap();
+    let reduced: Value = serde_json::from_str(&reduced).unwrap();
+    assert_eq!(
+        reduced[SAMPLING_REQUEST_ID_KEY],
+        json!(sample.sampling_request_id)
+    );
+    assert!(reduced.get(PREDECESSOR_RESPONSE_IDS_KEY).is_none());
+    boundary.sampling_request_id = sample.sampling_request_id;
+    boundary.predecessor_response_ids = sample.predecessor_response_ids;
+    assert_eq!(
+        boundary
+            .provider_turn_metadata_json(/*include_internal*/ true)
+            .unwrap(),
+        expected
+    );
 
     let over = metadata_with_remote(&format!("{boundary_url}x"));
-    let body = over.client_metadata(/*include_internal*/ false);
+    let body = over.client_metadata("test", /*include_internal*/ false);
     let canonical = &body[X_CODEX_TURN_METADATA_HEADER];
     assert_eq!(
         canonical,
@@ -82,6 +115,59 @@ fn turn_metadata_keeps_the_exact_boundary_and_omits_an_overlong_remote() {
         serde_json::from_str::<Value>(canonical).unwrap()["workspaces"]["/workspace/東京"],
         json!({"latest_git_commit_hash":"abc123","has_changes":false})
     );
+}
+
+#[test]
+fn websocket_refresh_preserves_remotes_that_fit_before_status_arrived() {
+    let with_status = |padding: usize| {
+        let mut metadata = metadata_with_remote("https://example.invalid/origin");
+        let url = format!("https://example.invalid/{}", "x".repeat(padding));
+        metadata
+            .workspaces
+            .get_mut("/workspace/東京")
+            .unwrap()
+            .associated_remote_urls
+            .as_mut()
+            .unwrap()
+            .insert(
+                "upstream".into(),
+                SanitizedGitUrl::try_from(url.as_str()).unwrap(),
+            );
+        metadata
+    };
+    let frame = |metadata: &CodexResponsesMetadata| {
+        metadata.client_metadata("test", /*include_internal*/ true)[X_CODEX_TURN_METADATA_HEADER]
+            .clone()
+    };
+    let boundary = MAX_TURN_METADATA_BYTES - frame(&with_status(0)).len();
+    assert_eq!(frame(&with_status(boundary)).len(), MAX_TURN_METADATA_BYTES);
+
+    // Exactly fits, one byte over, and upstream was already too long to send.
+    for (padding, keep_status) in [
+        (boundary, true),
+        (boundary + 1, false),
+        (MAX_TURN_METADATA_BYTES, true),
+    ] {
+        let mut metadata = with_status(padding);
+        let latest = metadata.workspaces.clone();
+        metadata
+            .workspaces
+            .get_mut("/workspace/東京")
+            .unwrap()
+            .has_changes = None;
+        let mut expected: Value = serde_json::from_str(&frame(&metadata)).unwrap();
+        if keep_status {
+            expected["workspaces"]["/workspace/東京"]["has_changes"] = json!(false);
+        }
+        let (sender, receiver) = watch::channel(metadata.workspaces.clone());
+        metadata.workspace_updates = Some(receiver);
+        sender.send(latest).unwrap();
+        metadata.refresh_websocket_workspaces();
+        assert_eq!(
+            serde_json::from_str::<Value>(&frame(&metadata)).unwrap(),
+            expected
+        );
+    }
 }
 
 #[test]
@@ -107,7 +193,7 @@ fn oversized_remote_preserves_other_metadata_and_short_remote_urls() {
             functions: BTreeMap::new(),
         },
     )]));
-    let body = metadata.client_metadata(/*include_internal*/ true);
+    let body = metadata.client_metadata("test", /*include_internal*/ true);
     let canonical = &body[X_CODEX_TURN_METADATA_HEADER];
     assert!(canonical.len() <= MAX_TURN_METADATA_BYTES);
     assert!(canonical.is_ascii());

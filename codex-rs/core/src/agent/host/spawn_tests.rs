@@ -42,7 +42,6 @@ async fn spawn_call(parent: &CodexThread) -> anyhow::Result<ToolInvocation> {
         .await?;
     Ok(ToolInvocation {
         session: Arc::clone(session),
-        turn: Arc::clone(&step.turn),
         step_context: step,
         cancellation_token: CancellationToken::new(),
         tracker: Default::default(),
@@ -95,7 +94,8 @@ async fn prepare_child_retains_loaded_exec_policy_requirements_after_mcp_refresh
     );
     let call = spawn_call(&parent).await?;
     assert_eq!(
-        call.turn
+        call.step_context
+            .turn
             .config
             .config_layer_stack
             .requirements()
@@ -103,9 +103,9 @@ async fn prepare_child_retains_loaded_exec_policy_requirements_after_mcp_refresh
         None
     );
     let reservation = InvocationReservation::default();
-    reservation.reserve(&parent.session, &call.turn, &call.call_id)?;
+    reservation.reserve(&parent.session, &call.step_context.turn, &call.call_id)?;
     let _guard = reservation.activate(&call);
-    let invocation = parent.tool_invocation(&call.turn.sub_id, &call.call_id)?;
+    let invocation = parent.tool_invocation(&call.step_context.turn.sub_id, &call.call_id)?;
     let prepared = parent.prepare_child(&invocation).await?;
     assert_eq!(
         prepared.exec_policy_source_requirements.as_deref(),
@@ -138,6 +138,7 @@ async fn same_manager_creation_retains_step_executor_and_shares_exec_policy() ->
     );
     config.features.enable(Feature::MultiAgentV2)?;
     config.features.enable(Feature::DeferredExecutor)?;
+    config.multi_agent_v2.expose_spawn_agent_service_tier = true;
     let environments = manager.environment_manager();
     // Leave the handshake pending so the registration stays attached throughout the spawn.
     let listener = TcpListener::bind(("127.0.0.1", 0))?;
@@ -169,14 +170,14 @@ async fn same_manager_creation_retains_step_executor_and_shares_exec_policy() ->
     let session = &parent.session;
     let call = spawn_call(&parent).await?;
     let reservation = InvocationReservation::default();
-    reservation.reserve(session, &call.turn, &call.call_id)?;
+    reservation.reserve(session, &call.step_context.turn, &call.call_id)?;
     assert!(
         parent
-            .tool_invocation(&call.turn.sub_id, &call.call_id)
+            .tool_invocation(&call.step_context.turn.sub_id, &call.call_id)
             .is_err()
     );
     let guard = reservation.activate(&call);
-    let invocation = parent.tool_invocation(&call.turn.sub_id, &call.call_id)?;
+    let invocation = parent.tool_invocation(&call.step_context.turn.sub_id, &call.call_id)?;
     let before = parent.prepare_child(&invocation).await?.exec_policy;
     let amendment = ExecPolicyAmendment::new(vec!["snapshot-tool".into(), "check".into()]);
     session.persist_execpolicy_amendment(&amendment).await?;
@@ -193,6 +194,7 @@ async fn same_manager_creation_retains_step_executor_and_shares_exec_policy() ->
                 fork_mode: None,
                 agent_type: None,
                 model: None,
+                service_tier: Some("flex".into()),
                 reasoning_effort: None,
             },
             HostThreadSpawnReservation {
@@ -204,6 +206,10 @@ async fn same_manager_creation_retains_step_executor_and_shares_exec_policy() ->
         )
         .await?;
     let child = manager.get_thread(child_id).await?;
+    assert_eq!(
+        child.config_snapshot().await.service_tier.as_deref(),
+        Some("flex")
+    );
     assert!(
         child
             .thread_extension_data()
@@ -238,14 +244,14 @@ async fn same_manager_creation_retains_step_executor_and_shares_exec_policy() ->
     drop(guard);
     assert!(
         parent
-            .tool_invocation(&call.turn.sub_id, &call.call_id)
+            .tool_invocation(&call.step_context.turn.sub_id, &call.call_id)
             .is_err()
     );
     drop(reservation);
     let next = InvocationReservation::default();
-    next.reserve(session, &call.turn, &call.call_id)?;
+    next.reserve(session, &call.step_context.turn, &call.call_id)?;
     let _next_guard = next.activate(&call);
-    parent.tool_invocation(&call.turn.sub_id, &call.call_id)?;
+    parent.tool_invocation(&call.step_context.turn.sub_id, &call.call_id)?;
     assert!(matches!(
         parent.prepare_child(&invocation).await,
         Err(ThreadSpawnError::Preparation(message)) if message == "spawning tool call finished"

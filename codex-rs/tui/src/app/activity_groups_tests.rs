@@ -45,6 +45,7 @@ fn reasoning(id: &str) -> ThreadItemPayload {
 fn turn(items: Vec<ThreadItemPayload>) -> Turn {
     Turn {
         id: "turn".to_owned(),
+        client_turn_id: None,
         root_turn_id: None,
         items: items.into_iter().map(ThreadItem::untimed).collect(),
         items_view: TurnItemsView::Full,
@@ -108,8 +109,8 @@ async fn older_page_hydration_keeps_pending_computer_and_exploration_completion(
         current.status = TurnStatus::InProgress;
         // Separate projections model reasoning arriving on its own intervening page.
         app.transcript_cells = project(&app, &current.items[..1]);
-        app.transcript_cells
-            .extend(project(&app, &current.items[1..2]));
+        let reasoning = project(&app, &current.items[1..2]);
+        app.transcript_cells.extend(reasoning);
         app.join_older_activity_group(/*boundary*/ 1, std::slice::from_ref(&current));
         assert!(app.transcript_cells.is_empty());
         if matches!(kind, ActivityKind::Computer) {
@@ -196,6 +197,7 @@ async fn every_page_split_folds_reasoning_before_answer_and_completion_boundarie
             let mut items = vec![call("call", kind, "completed"), reasoning("detail")];
             if let Some(text) = answer {
                 items.push(ThreadItemPayload::AgentMessage {
+                    file_environment: None,
                     moderation: None,
                     id: "answer".to_owned(),
                     text: text.to_owned(),

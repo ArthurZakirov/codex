@@ -2,6 +2,7 @@
 //!
 //! See [`PathUri`] for scheme, normalization, and serialization behavior.
 
+use crate::PathUriParseError::InvalidReference;
 use base64::Engine;
 use codex_utils_absolute_path::AbsolutePathBuf;
 use codex_utils_absolute_path::normalize_windows_device_path;
@@ -25,14 +26,20 @@ use url::Url;
 mod absolute_path_normalization;
 mod api_path_string;
 mod config_path;
+mod environment_path_uri;
 mod native_path_bytes;
 mod platform;
+mod registered_path;
 
+use absolute_path_normalization::append_segment;
+use absolute_path_normalization::normalize_segments;
 use absolute_path_normalization::path_uri_from_segments;
 
 pub use api_path_string::LegacyAppPathString;
 pub use api_path_string::LegacyAppPathStringError;
+pub use environment_path_uri::EnvironmentPathUri;
 pub use platform::Platform;
+pub use registered_path::RegisteredPath;
 
 pub const FILE_SCHEME: &str = "file";
 const BAD_PATH_URI_PREFIX: &str = "file:///%00/bad/path/";
@@ -103,6 +110,77 @@ impl PathUri {
     /// Parses and validates a `file:` URI.
     pub fn parse(uri: &str) -> Result<Self, PathUriParseError> {
         Url::parse(uri)?.try_into()
+    }
+
+    /// Parse the part after the owner slash. Reject URL rewrites such as
+    /// a parent segment disappearing, C| becoming C: or server 1 becoming 0.0.0.1.
+    fn parse_link_path(text: &str) -> Result<Self, PathUriParseError> {
+        let (server, path) = if let Some(unc) = text.strip_prefix('/') {
+            let (server, path) = unc
+                .split_once('/')
+                .ok_or(InvalidReference("missing UNC share"))?;
+            (Some(server), path)
+        } else {
+            (None, text)
+        };
+        // Only wire input promises percent escapes. A typed PathUri can
+        // already contain a literal '%', which we quote when writing the link.
+        if text.split('%').skip(1).any(|part| {
+            !matches!(part.as_bytes(), [a, b, ..] if a.is_ascii_hexdigit() && b.is_ascii_hexdigit())
+        }) {
+            return Err(InvalidReference("malformed percent escape"));
+        }
+        let url = Url::parse(&format!("file:/{text}"))?;
+        let raw = urlencoding::decode_binary(path.as_bytes());
+        if text.bytes().any(|b| matches!(b, 0..=b' ' | b'\\' | 0x7f))
+            || raw != urlencoding::decode_binary(&url.path().as_bytes()[1..])
+        {
+            return Err(InvalidReference("file URL would change the path"));
+        }
+        let uri = Self::try_from(url)?;
+        if server.is_some_and(|host| !uri.has_unc_server(host)) {
+            return Err(InvalidReference("file URL would change the UNC server"));
+        }
+        Ok(uri)
+    }
+
+    /// Give equivalent file references one key without changing the file they name.
+    fn into_file_link(mut self) -> Result<Self, PathUriParseError> {
+        let depth = self
+            .lexical_depth()
+            .ok_or(InvalidReference("ambiguous file path"))?;
+        let convention = self.infer_path_convention();
+        // A drive or UNC share contributes the first path component.
+        let drive_or_share = convention == Some(PathConvention::Windows);
+        let root = depth == usize::from(drive_or_share);
+        let encoded = self.encoded_path();
+        if encoded.starts_with("//") || (drive_or_share && depth == 0) {
+            return Err(InvalidReference("ambiguous UNC server"));
+        }
+        if encoded.ends_with('/') && (!root || encoded.ends_with("//")) {
+            return Err(InvalidReference("unexpected trailing separator"));
+        }
+        // Collapse /work//%61 and /work/a to one key without losing Unix bytes.
+        let bytes = self.decoded_path_bytes();
+        let parts = bytes.split(|&b| b == b'/').filter(|s| !s.is_empty());
+        let mut canonical = String::with_capacity(encoded.len());
+        for (index, part) in parts.enumerate() {
+            absolute_path_normalization::append_segment(&mut canonical, part, index == 0);
+        }
+        if root {
+            canonical.push('/');
+        }
+        self.0.set_path(&canonical);
+        if self.infer_path_convention() != convention {
+            return Err(InvalidReference("ambiguous drive letter"));
+        }
+        Ok(self)
+    }
+
+    fn has_unc_server(&self, server: &str) -> bool {
+        self.0
+            .host_str()
+            .is_some_and(|host| host.eq_ignore_ascii_case(server))
     }
 
     /// Converts an absolute path on the current host to a `file:` URI.
@@ -348,13 +426,13 @@ impl PathUri {
             return false;
         }
         let convention = convention.unwrap_or(PathConvention::Posix);
-        let Some(path_segments) = containment_path_segments(&self.0, convention) else {
+        let Some(mut path_segments) = containment_path_segments(&self.0, convention) else {
             return false;
         };
         let Some(base_segments) = containment_path_segments(&base.0, convention) else {
             return false;
         };
-        native_path_segments_start_with(&path_segments, &base_segments, convention)
+        strip_native_path_segments_prefix(&mut path_segments, base_segments, convention)
     }
 
     /// Returns whether the lexical subtrees rooted at these URIs overlap.
@@ -385,7 +463,7 @@ impl PathUri {
             return None;
         }
         let convention = self.infer_path_convention()?;
-        containment_path_segments(&self.0, convention).map(|segments| segments.len())
+        containment_path_segments(&self.0, convention).map(Iterator::count)
     }
 
     /// Returns the decoded relative path from `base` to this URI.
@@ -410,20 +488,18 @@ impl PathUri {
         }
 
         let convention = self.infer_path_convention()?;
-        let path_segments = containment_path_segments(&self.0, convention)?;
+        let mut path_segments = containment_path_segments(&self.0, convention)?;
         let base_segments = containment_path_segments(&base.0, convention)?;
-        if !native_path_segments_start_with(&path_segments, &base_segments, convention) {
+        if !strip_native_path_segments_prefix(&mut path_segments, base_segments, convention) {
             return None;
         }
-        let relative_segments = &path_segments[base_segments.len()..];
         let separator = match convention {
             PathConvention::Posix => "/",
             PathConvention::Windows => "\\",
         };
         Some(
-            relative_segments
-                .iter()
-                .map(|segment| decode_uri_path(segment))
+            path_segments
+                .map(decode_uri_path)
                 .collect::<Vec<_>>()
                 .join(separator),
         )
@@ -492,44 +568,39 @@ impl PathUri {
             });
         }
 
-        let mut url = self.0.clone();
-        let anchor_depth = usize::from(convention == PathConvention::Windows);
-        let mut depth = url
-            .path_segments()
-            .map(|segments| segments.filter(|segment| !segment.is_empty()).count())
-            .unwrap_or_default();
         let windows_root_relative = convention == PathConvention::Windows
             && matches!(path_bytes, [b'\\' | b'/', rest @ ..] if !matches!(rest, [b'\\' | b'/', ..]));
+        // Keep the URL prefix verbatim (it can contain non-UTF-8 bytes).
+        // Only newly appended names need escaping.
+        let base = self.encoded_path().trim_end_matches('/').split('/').skip(1);
+        let limit = if windows_root_relative { 1 } else { usize::MAX };
+        let (parts, retained, _) =
+            normalize_segments(convention, base.take(limit), convention.path_segments(path));
+        if retained == 0 && convention == PathConvention::Posix {
+            // The absolute parser preserves a drive-shaped POSIX name like /C:/work.
+            return Self::from_absolute_native_path(&format!("/{}", parts.join("/")), convention)
+                .ok_or_else(|| PathUriParseError::InvalidFileUriPath {
+                    path: path.to_string(),
+                });
+        }
+        let mut suffix = String::new();
+        for (index, name) in parts.iter().enumerate().skip(retained) {
+            append_segment(&mut suffix, name, index == 0);
+        }
+        let mut url = self.0.clone();
         {
             let Ok(mut segments) = url.path_segments_mut() else {
                 unreachable!("validated file URLs support hierarchical path segments");
             };
-            segments.pop_if_empty();
-            if windows_root_relative {
-                while depth > anchor_depth {
-                    segments.pop();
-                    depth -= 1;
-                }
+            for _ in self.encoded_path().split('/').skip(1 + retained) {
+                segments.pop();
             }
-            let path = match convention {
-                PathConvention::Posix => path.to_string(),
-                PathConvention::Windows => path.replace('\\', "/"),
-            };
-            for component in path.split('/') {
-                match component {
-                    "" | "." => {}
-                    ".." => {
-                        if depth > anchor_depth {
-                            segments.pop();
-                            depth -= 1;
-                        }
-                    }
-                    component => {
-                        segments.push(component);
-                        depth += 1;
-                    }
-                }
+            if !suffix.is_empty() {
+                segments.push("");
             }
+        }
+        if !suffix.is_empty() {
+            url = url.join(&format!(".{suffix}"))?;
         }
         Self::try_from(url)
     }
@@ -606,7 +677,15 @@ impl PathUri {
             ));
         }
 
-        let path = self.0.to_file_path().map_err(|()| {
+        // parent() may return file:///C:. Windows requires the root separator.
+        let mut url = Cow::Borrowed(&self.0);
+        if self.0.host_str().is_none()
+            && let Some(drive) = self.encoded_path().strip_prefix('/')
+            && is_windows_drive_uri_segment(drive)
+        {
+            url.to_mut().set_path(&format!("/{drive}/"));
+        }
+        let path = url.to_file_path().map_err(|()| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
                 PathUriParseError::InvalidFileUriPath {
@@ -641,8 +720,18 @@ impl TryFrom<Url> for PathUri {
         }
         validate_file_url(&url)?;
         let url = without_localhost_authority(url);
-        let url = with_normalized_windows_drive_letter(url);
-        Ok(Self(url))
+        // Native path constructors can keep a literal pipe. Re-parsing
+        // file:///C|/a would silently select the Windows drive instead.
+        let mut path = Self(with_normalized_windows_drive_letter(url));
+        if path
+            .encoded_path()
+            .strip_prefix('/')
+            .is_some_and(starts_with_drive_pipe)
+        {
+            let escaped = path.encoded_path().replacen('|', "%7C", 1);
+            path.0.set_path(&escaped);
+        }
+        Ok(path)
     }
 }
 
@@ -764,6 +853,11 @@ fn decode_bad_path_uri(url: &Url) -> Option<Vec<u8>> {
         .then_some(path_bytes)
 }
 
+// URL parsers treat a leading `C|` as a drive even in a POSIX filename.
+fn starts_with_drive_pipe(path: impl AsRef<[u8]>) -> bool {
+    matches!(path.as_ref(), [letter, b'|'] | [letter, b'|', b'/', ..] if letter.is_ascii_alphabetic())
+}
+
 fn is_windows_drive_uri_segment(segment: &str) -> bool {
     matches!(
         segment.as_bytes(),
@@ -771,40 +865,48 @@ fn is_windows_drive_uri_segment(segment: &str) -> bool {
     )
 }
 
-fn containment_path_segments(url: &Url, convention: PathConvention) -> Option<Vec<&str>> {
-    let segments = url
-        .path_segments()?
-        .filter(|segment| !segment.is_empty())
-        .collect::<Vec<_>>();
-    (!segments.iter().any(|segment| {
-        urlencoding::decode_binary(segment.as_bytes())
-            .iter()
-            .any(|byte| *byte == b'/' || (convention == PathConvention::Windows && *byte == b'\\'))
-    }))
-    .then_some(segments)
+fn containment_path_segments(
+    url: &Url,
+    convention: PathConvention,
+) -> Option<impl Iterator<Item = &str>> {
+    let segments = url.path_segments()?.filter(|segment| !segment.is_empty());
+    let windows = convention == PathConvention::Windows;
+    // Check the whole path, including any suffix beyond a matched prefix. Plain URI
+    // paths already use slash boundaries and do not need per-segment decoding.
+    if url
+        .path()
+        .bytes()
+        .any(|byte| byte == b'%' || (windows && byte == b'\\'))
+        && segments.clone().any(|segment| {
+            urlencoding::decode_binary(segment.as_bytes())
+                .iter()
+                .any(|byte| *byte == b'/' || (windows && *byte == b'\\'))
+        })
+    {
+        return None;
+    }
+    Some(segments)
 }
 
-fn native_path_segments_start_with(
-    path_segments: &[&str],
-    base_segments: &[&str],
+fn strip_native_path_segments_prefix<'a, 'b>(
+    path: &mut impl Iterator<Item = &'a str>,
+    mut base: impl Iterator<Item = &'b str>,
     convention: PathConvention,
 ) -> bool {
-    match convention {
-        PathConvention::Posix => {
-            path_segments.len() >= base_segments.len()
-                && path_segments.iter().zip(base_segments).all(|(path, base)| {
-                    urlencoding::decode_binary(path.as_bytes())
-                        == urlencoding::decode_binary(base.as_bytes())
-                })
-        }
-        PathConvention::Windows => {
-            path_segments.len() >= base_segments.len()
-                && path_segments.iter().zip(base_segments).all(|(path, base)| {
-                    path.eq_ignore_ascii_case(base)
-                        || decode_uri_path(path).eq_ignore_ascii_case(&decode_uri_path(base))
-                })
-        }
-    }
+    base.all(|base| {
+        path.next().is_some_and(|path| match convention {
+            PathConvention::Posix => {
+                path == base
+                    || ((path.contains('%') || base.contains('%'))
+                        && urlencoding::decode_binary(path.as_bytes())
+                            == urlencoding::decode_binary(base.as_bytes()))
+            }
+            PathConvention::Windows => {
+                path.eq_ignore_ascii_case(base)
+                    || decode_uri_path(path).eq_ignore_ascii_case(&decode_uri_path(base))
+            }
+        })
+    })
 }
 
 fn infer_opaque_path_convention(path_bytes: &[u8]) -> Option<PathConvention> {
@@ -901,11 +1003,7 @@ fn parse_unnormalized_windows_path(path: &str) -> Option<PathUri> {
             Some(host),
             std::iter::once(share).chain(components),
         )
-        .filter(|uri| {
-            uri.0
-                .host_str()
-                .is_some_and(|parsed| parsed.eq_ignore_ascii_case(host))
-        })
+        .filter(|uri| uri.has_unc_server(host))
         .or_else(|| Some(windows_opaque_path_uri(path)));
     }
 
@@ -948,10 +1046,11 @@ fn validate_common_known_uri(url: &Url) -> Result<(), PathUriParseError> {
 /// Applies the common URI checks plus `file:` path-byte restrictions.
 fn validate_file_url(url: &Url) -> Result<(), PathUriParseError> {
     validate_common_known_uri(url)?;
-    // `Url` accepts `%00`, but native path APIs use null as a terminator and
-    // `Url::to_file_path` cannot represent a decoded null byte.
-    if urlencoding::decode_binary(url.path().as_bytes()).contains(&0)
-        && decode_bad_path_uri(url).is_none()
+    // Native parents can disappear on readback, and NUL is reserved for
+    // the opaque encoding of paths that have no ordinary URI spelling.
+    if url.path().split('/').any(|part| matches!(part, "." | ".."))
+        || (urlencoding::decode_binary(url.path().as_bytes()).contains(&0)
+            && decode_bad_path_uri(url).is_none())
     {
         return Err(PathUriParseError::InvalidFileUriPath {
             path: url.to_string(),
@@ -962,6 +1061,8 @@ fn validate_file_url(url: &Url) -> Result<(), PathUriParseError> {
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum PathUriParseError {
+    #[error("{0}")]
+    InvalidReference(&'static str),
     #[error("invalid URI: {0}")]
     InvalidUri(#[from] url::ParseError),
     #[error("unsupported path URI scheme `{0}`")]
@@ -978,6 +1079,8 @@ pub enum PathUriParseError {
     FragmentNotAllowed,
     #[error("path `{0}` must resolve to a relative descendant when joining a path URI")]
     JoinPathMustBeDescendant(String),
+    #[error("path contains a parent component: {0}")]
+    ParentComponent(String),
 }
 
 /// Path syntax used to render a [`PathUri`] as an operating-system path.

@@ -22,7 +22,8 @@ async fn resumed_initial_messages_render_history() {
     let mut configured = crate::session_state::ThreadSessionState {
         read_only_history: false,
         thread_settings_confirmed: true,
-        primary_environment_cwd: None,
+        confirmed_permissions: None,
+        default_environment_cwd: None,
         daybreak_enabled: true,
         windows_sandbox_host: crate::app::WindowsSandboxHost::Local,
         thread_id,
@@ -36,7 +37,7 @@ async fn resumed_initial_messages_render_history() {
         approvals_reviewer: ApprovalsReviewer::User,
         permission_profile: PermissionProfile::read_only(),
         active_permission_profile: None,
-        cwd: test_path_buf("/home/user/project").abs(),
+        cwd: test_path_buf("/home/user/project").abs().into(),
         runtime_workspace_roots: Vec::new(),
         instruction_source_paths: Vec::new(),
         reasoning_effort: Some(ReasoningEffortConfig::default()),
@@ -50,13 +51,14 @@ async fn resumed_initial_messages_render_history() {
     chat.status_account_display = Some(StatusAccountDisplay::ApiKey);
     let mut model = crate::test_support::TEST_MODEL_PRESETS[0].clone();
     model.available_access_programs = Some(codex_protocol::openai_models::ModelAccessPrograms {
+        daybreak_availability: Default::default(),
         cyber: vec![codex_protocol::turn_input::CyberAccessProgram::Standard],
     });
-    chat.model_catalog = Arc::new(ModelCatalog::new(vec![model]));
+    set_test_model_catalog(&mut chat, vec![model]);
     chat.handle_thread_session(configured.clone());
     assert!(
         chat.model_catalog
-            .models
+            .models()
             .iter()
             .all(|model| model.available_access_programs.is_none()),
         "access from the launch directory must not carry over to the attached project"
@@ -90,7 +92,7 @@ async fn resumed_initial_messages_render_history() {
     chat.set_feature_enabled(Feature::CliDaybreak, /*enabled*/ true);
     chat.show_welcome_banner = false;
     chat.local_settings.tui.show_tooltips = false;
-    chat.config.cwd = configured.cwd.clone();
+    chat.config.cwd = configured.cwd.to_abs_path().ok().unwrap();
     chat.transcript.active_cell = Some(ChatWidget::placeholder_session_header_cell(&chat.config));
     configured.thread_id = ThreadId::new();
     chat.handle_thread_session(configured);
@@ -187,7 +189,8 @@ async fn restored_conversation_ultra_remains_selected_after_switching_to_plan() 
     chat.handle_thread_session(crate::session_state::ThreadSessionState {
         read_only_history: false,
         thread_settings_confirmed: true,
-        primary_environment_cwd: None,
+        confirmed_permissions: None,
+        default_environment_cwd: None,
         daybreak_enabled: false,
         windows_sandbox_host: crate::app::WindowsSandboxHost::Local,
         thread_id: ThreadId::new(),
@@ -201,7 +204,7 @@ async fn restored_conversation_ultra_remains_selected_after_switching_to_plan() 
         approvals_reviewer: ApprovalsReviewer::User,
         permission_profile: PermissionProfile::read_only(),
         active_permission_profile: None,
-        cwd: test_path_buf("/home/user/project").abs(),
+        cwd: test_path_buf("/home/user/project").abs().into(),
         runtime_workspace_roots: Vec::new(),
         instruction_source_paths: Vec::new(),
         reasoning_effort: Some(ReasoningEffortConfig::Ultra),
@@ -338,6 +341,8 @@ async fn replayed_delegated_tool_output_is_attributed_without_seeding_composer_h
     let (mut chat, mut rx, _ops) = make_chatwidget_manual(/*model_override*/ None).await;
 
     let item = AppServerThreadItemPayload::FunctionCallOutput {
+        kind: None,
+        is_steer: false,
         id: "delegation-1".to_string(),
         name: "send_message_to_thread".to_string(),
         namespace: Some("codex_tui".to_string()),
@@ -411,6 +416,112 @@ async fn replayed_delegated_tool_output_is_attributed_without_seeding_composer_h
 }
 
 #[tokio::test]
+async fn replayed_explicit_prompts_render_without_thread_attribution_or_composer_history() {
+    use codex_app_server_protocol::FunctionCallOutputKind::Automation;
+    use codex_app_server_protocol::FunctionCallOutputKind::Delegation;
+    use codex_app_server_protocol::FunctionCallOutputKind::ToolResult;
+
+    let (mut chat, mut rx, _ops) = make_chatwidget_manual(/*model_override*/ None).await;
+    let assignment = |id: &str, kind, text: &str| AppServerThreadItemPayload::FunctionCallOutput {
+        id: id.to_string(),
+        namespace: Some("tasks".into()),
+        name: "assign".into(),
+        kind,
+        is_steer: false,
+        output: FunctionCallOutputBody::Text(text.into()),
+    };
+    let scheduled = |id: &str, kind, text: &str| AppServerThreadItemPayload::FunctionCallOutput {
+        id: id.to_string(),
+        namespace: Some("agent".into()),
+        name: "automation_run".into(),
+        kind,
+        is_steer: false,
+        output: FunctionCallOutputBody::Text(text.into()),
+    };
+    let items = [
+        assignment("task", Some(Delegation), "Check the build."),
+        assignment(
+            "compact",
+            Some(Delegation),
+            concat!(
+                "<codex_delegation><source_thread_id>source</source_thread_id>",
+                "<source_orbit_id>orbit</source_orbit_id>",
+                "<input>Check `&lt;main&gt;`.</input></codex_delegation>",
+            ),
+        ),
+        AppServerThreadItemPayload::FunctionCallOutput {
+            id: "handoff".into(),
+            namespace: Some("codex_app".into()),
+            name: "handoff_thread".into(),
+            kind: Some(Delegation),
+            is_steer: false,
+            output: FunctionCallOutputBody::Text(
+                concat!(
+                    "<codex_delegation>\n  <source_thread_id>source</source_thread_id>\n",
+                    "  <input>Run tests &amp; report.</input>\n</codex_delegation>",
+                )
+                .into(),
+            ),
+        },
+        assignment("receipt", Some(ToolResult), "Message delivered."),
+        assignment("unmarked", None, "Ordinary output"),
+        assignment("blank", Some(Delegation), "  "),
+        scheduled(
+            "cron",
+            Some(Automation),
+            concat!(
+                "Automation: Daily\nAutomation ID: daily\nAutomation memory: /tmp/memory\n",
+                "Last run: never\n\nReview the build log.",
+            ),
+        ),
+        scheduled(
+            "heartbeat",
+            None,
+            concat!(
+                "<heartbeat><automation_id>a</automation_id>",
+                "<current_time_iso>2026-12-14T12:00:00Z</current_time_iso>",
+                "<instructions>Check for changes.</instructions></heartbeat>",
+            ),
+        ),
+        scheduled("unsupported", Some(Automation), "Scheduled work."),
+        AppServerThreadItemPayload::FunctionCallOutput {
+            id: "follow-up".into(),
+            namespace: Some("tasks".into()),
+            name: "assign".into(),
+            kind: Some(Delegation),
+            is_steer: true,
+            output: FunctionCallOutputBody::Text("Send the report.".into()),
+        },
+    ];
+    for item in &items {
+        chat.replay_thread_item(
+            item.clone(),
+            "turn-1".into(),
+            ReplayKind::ResumeInitialMessages,
+        );
+    }
+    let cells = drain_insert_history(&mut rx);
+    let projected = crate::thread_transcript::thread_items_to_transcript_cells(
+        /*thread_id*/ None,
+        &chat.config.cwd,
+        items,
+        crate::thread_transcript::RawReasoningVisibility::Hidden,
+        /*config*/ None,
+    );
+    let rendered = lines_to_single_string(&cells.concat());
+    // Chat inserts a blank line between messages when it drains history cells.
+    let transcript = projected
+        .iter()
+        .map(|cell| lines_to_single_string(&cell.transcript_lines(/*width*/ 80)))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert_eq!(transcript, rendered);
+    assert_chatwidget_snapshot!("replayed_explicit_prompts", rendered);
+    chat.handle_key_event(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+    assert_eq!(chat.bottom_pane.composer_text(), "");
+}
+
+#[tokio::test]
 async fn replayed_nested_review_prompts_do_not_render_or_seed_composer_history() {
     let (mut chat, mut rx, _ops) = make_chatwidget_manual(/*model_override*/ None).await;
     let review_hint = "current changes";
@@ -464,6 +575,7 @@ async fn replayed_nested_review_prompts_do_not_render_or_seed_composer_history()
                     ThreadItem::untimed(user_message("review-prompt-1", review_prompt)),
                     ThreadItem::untimed(user_message("review-prompt-2", review_prompt)),
                     ThreadItem::untimed(AppServerThreadItemPayload::AgentMessage {
+                        file_environment: None,
                         moderation: None,
                         id: "review-result".to_string(),
                         text: "review result is retained".to_string(),
@@ -513,7 +625,8 @@ async fn replayed_user_message_preserves_text_elements_and_local_images() {
     let configured = crate::session_state::ThreadSessionState {
         read_only_history: false,
         thread_settings_confirmed: true,
-        primary_environment_cwd: None,
+        confirmed_permissions: None,
+        default_environment_cwd: None,
         daybreak_enabled: false,
         windows_sandbox_host: crate::app::WindowsSandboxHost::Local,
         thread_id,
@@ -527,7 +640,7 @@ async fn replayed_user_message_preserves_text_elements_and_local_images() {
         approvals_reviewer: ApprovalsReviewer::User,
         permission_profile: PermissionProfile::read_only(),
         active_permission_profile: None,
-        cwd: test_path_buf("/home/user/project").abs(),
+        cwd: test_path_buf("/home/user/project").abs().into(),
         runtime_workspace_roots: Vec::new(),
         instruction_source_paths: Vec::new(),
         reasoning_effort: Some(ReasoningEffortConfig::default()),
@@ -582,14 +695,15 @@ async fn replayed_user_message_preserves_remote_image_urls() {
     let (mut chat, mut rx, _ops) = make_chatwidget_manual(/*model_override*/ None).await;
 
     let message = "replayed with remote image".to_string();
-    let remote_image_urls = vec!["https://example.com/image.png".to_string()];
+    let remote_image_urls: Vec<Arc<str>> = vec![Arc::from("https://example.com/image.png")];
 
     let thread_id = ThreadId::new();
     let rollout_file = NamedTempFile::new().unwrap();
     let configured = crate::session_state::ThreadSessionState {
         read_only_history: false,
         thread_settings_confirmed: true,
-        primary_environment_cwd: None,
+        confirmed_permissions: None,
+        default_environment_cwd: None,
         daybreak_enabled: false,
         windows_sandbox_host: crate::app::WindowsSandboxHost::Local,
         thread_id,
@@ -603,7 +717,7 @@ async fn replayed_user_message_preserves_remote_image_urls() {
         approvals_reviewer: ApprovalsReviewer::User,
         permission_profile: PermissionProfile::read_only(),
         active_permission_profile: None,
-        cwd: test_path_buf("/home/user/project").abs(),
+        cwd: test_path_buf("/home/user/project").abs().into(),
         runtime_workspace_roots: Vec::new(),
         instruction_source_paths: Vec::new(),
         reasoning_effort: Some(ReasoningEffortConfig::default()),
@@ -695,7 +809,8 @@ async fn session_configured_syncs_widget_config_permissions_and_cwd() {
     let configured = crate::session_state::ThreadSessionState {
         read_only_history: false,
         thread_settings_confirmed: true,
-        primary_environment_cwd: None,
+        confirmed_permissions: None,
+        default_environment_cwd: None,
         daybreak_enabled: false,
         windows_sandbox_host: crate::app::WindowsSandboxHost::Local,
         thread_id: ThreadId::new(),
@@ -709,8 +824,8 @@ async fn session_configured_syncs_widget_config_permissions_and_cwd() {
         approvals_reviewer: ApprovalsReviewer::User,
         permission_profile: expected_permission_profile,
         active_permission_profile: None,
-        cwd: expected_cwd.clone(),
-        runtime_workspace_roots: vec![expected_cwd.clone()],
+        cwd: expected_cwd.clone().into(),
+        runtime_workspace_roots: vec![expected_cwd.clone().into()],
         instruction_source_paths: Vec::new(),
         reasoning_effort: Some(ReasoningEffortConfig::default()),
         collaboration_mode: None,
@@ -734,8 +849,8 @@ async fn session_configured_syncs_widget_config_permissions_and_cwd() {
     chat.handle_manage_skills_closed();
     assert!(matches!(
         ops.try_recv(),
-        Ok(AppCommand::ListSkills { cwds, force_reload: true })
-            if cwds == vec![expected_cwd.to_path_buf()]
+        Ok(AppCommand::ListSkills { cwd, force_reload: true })
+            if cwd == PathUri::from_abs_path(&expected_cwd)
     ));
 
     let updated_profile = PermissionProfile::workspace_write();
@@ -777,7 +892,8 @@ async fn session_configured_preserves_profile_workspace_roots() {
     let configured = crate::session_state::ThreadSessionState {
         read_only_history: false,
         thread_settings_confirmed: true,
-        primary_environment_cwd: None,
+        confirmed_permissions: None,
+        default_environment_cwd: None,
         daybreak_enabled: false,
         windows_sandbox_host: crate::app::WindowsSandboxHost::Local,
         thread_id: ThreadId::new(),
@@ -791,8 +907,11 @@ async fn session_configured_preserves_profile_workspace_roots() {
         approvals_reviewer: ApprovalsReviewer::User,
         permission_profile: session_permission_profile.clone(),
         active_permission_profile: None,
-        cwd: session_cwd.clone(),
-        runtime_workspace_roots: session_runtime_workspace_roots.clone(),
+        cwd: session_cwd.clone().into(),
+        runtime_workspace_roots: session_runtime_workspace_roots
+            .iter()
+            .map(PathUri::from_abs_path)
+            .collect(),
         instruction_source_paths: Vec::new(),
         reasoning_effort: Some(ReasoningEffortConfig::default()),
         collaboration_mode: None,
@@ -825,7 +944,8 @@ async fn session_configured_external_sandbox_keeps_external_runtime_policy() {
     let configured = crate::session_state::ThreadSessionState {
         read_only_history: false,
         thread_settings_confirmed: true,
-        primary_environment_cwd: None,
+        confirmed_permissions: None,
+        default_environment_cwd: None,
         daybreak_enabled: false,
         windows_sandbox_host: crate::app::WindowsSandboxHost::Local,
         thread_id: ThreadId::new(),
@@ -839,7 +959,7 @@ async fn session_configured_external_sandbox_keeps_external_runtime_policy() {
         approvals_reviewer: ApprovalsReviewer::User,
         permission_profile: expected_permission_profile,
         active_permission_profile: None,
-        cwd: test_path_buf("/home/user/external").abs(),
+        cwd: test_path_buf("/home/user/external").abs().into(),
         runtime_workspace_roots: Vec::new(),
         instruction_source_paths: Vec::new(),
         reasoning_effort: Some(ReasoningEffortConfig::default()),
@@ -861,14 +981,15 @@ async fn session_configured_external_sandbox_keeps_external_runtime_policy() {
 async fn replayed_user_message_with_only_remote_images_renders_history_cell() {
     let (mut chat, mut rx, _ops) = make_chatwidget_manual(/*model_override*/ None).await;
 
-    let remote_image_urls = vec!["https://example.com/remote-only.png".to_string()];
+    let remote_image_urls: Vec<Arc<str>> = vec![Arc::from("https://example.com/remote-only.png")];
 
     let thread_id = ThreadId::new();
     let rollout_file = NamedTempFile::new().unwrap();
     let configured = crate::session_state::ThreadSessionState {
         read_only_history: false,
         thread_settings_confirmed: true,
-        primary_environment_cwd: None,
+        confirmed_permissions: None,
+        default_environment_cwd: None,
         daybreak_enabled: false,
         windows_sandbox_host: crate::app::WindowsSandboxHost::Local,
         thread_id,
@@ -882,7 +1003,7 @@ async fn replayed_user_message_with_only_remote_images_renders_history_cell() {
         approvals_reviewer: ApprovalsReviewer::User,
         permission_profile: PermissionProfile::read_only(),
         active_permission_profile: None,
-        cwd: test_path_buf("/home/user/project").abs(),
+        cwd: test_path_buf("/home/user/project").abs().into(),
         runtime_workspace_roots: Vec::new(),
         instruction_source_paths: Vec::new(),
         reasoning_effort: Some(ReasoningEffortConfig::default()),
@@ -932,7 +1053,8 @@ async fn replayed_user_message_with_only_local_images_renders_history_cell() {
     let configured = crate::session_state::ThreadSessionState {
         read_only_history: false,
         thread_settings_confirmed: true,
-        primary_environment_cwd: None,
+        confirmed_permissions: None,
+        default_environment_cwd: None,
         daybreak_enabled: false,
         windows_sandbox_host: crate::app::WindowsSandboxHost::Local,
         thread_id,
@@ -946,7 +1068,7 @@ async fn replayed_user_message_with_only_local_images_renders_history_cell() {
         approvals_reviewer: ApprovalsReviewer::User,
         permission_profile: PermissionProfile::read_only(),
         active_permission_profile: None,
-        cwd: test_path_buf("/home/user/project").abs(),
+        cwd: test_path_buf("/home/user/project").abs().into(),
         runtime_workspace_roots: Vec::new(),
         instruction_source_paths: Vec::new(),
         reasoning_effort: Some(ReasoningEffortConfig::default()),
@@ -1053,6 +1175,7 @@ async fn prompt_edit_stops_streaming_without_submitting_queued_input() {
     let retained_turn = AppServerTurn {
         items: vec![
             ThreadItem::untimed(AppServerThreadItemPayload::AgentMessage {
+                file_environment: None,
                 moderation: None,
                 id: "retained-response".to_string(),
                 text: "retained response".to_string(),
@@ -1071,6 +1194,7 @@ async fn prompt_edit_stops_streaming_without_submitting_queued_input() {
                 }],
             }),
             ThreadItem::untimed(AppServerThreadItemPayload::AgentMessage {
+                file_environment: None,
                 moderation: None,
                 id: "private-commentary".to_string(),
                 text: "hidden voice commentary".to_string(),
@@ -1088,6 +1212,7 @@ async fn prompt_edit_stops_streaming_without_submitting_queued_input() {
         )
     };
     chat.reset_after_prompt_revert(/*rollout_path*/ None, &[retained_turn]);
+    assert!(chat.turn_lifecycle.has_turn_history);
     chat.pre_draw_tick();
 
     assert_eq!(
@@ -1233,6 +1358,7 @@ async fn replayed_retryable_app_server_error_keeps_turn_running() {
             thread_id: "thread-1".to_string(),
             turn: AppServerTurn {
                 id: "turn-1".to_string(),
+                client_turn_id: None,
                 root_turn_id: None,
                 items_view: codex_app_server_protocol::TurnItemsView::Full,
                 items: Vec::new(),
@@ -1293,7 +1419,8 @@ async fn replayed_reasoning_item_preserves_summary_parts_and_hides_raw_reasoning
     chat.handle_thread_session(crate::session_state::ThreadSessionState {
         read_only_history: false,
         thread_settings_confirmed: true,
-        primary_environment_cwd: None,
+        confirmed_permissions: None,
+        default_environment_cwd: None,
         daybreak_enabled: false,
         windows_sandbox_host: crate::app::WindowsSandboxHost::Local,
         thread_id: ThreadId::new(),
@@ -1307,7 +1434,7 @@ async fn replayed_reasoning_item_preserves_summary_parts_and_hides_raw_reasoning
         approvals_reviewer: ApprovalsReviewer::User,
         permission_profile: PermissionProfile::read_only(),
         active_permission_profile: None,
-        cwd: test_project_path().abs(),
+        cwd: test_project_path().abs().into(),
         runtime_workspace_roots: Vec::new(),
         instruction_source_paths: Vec::new(),
         reasoning_effort: None,
@@ -1348,7 +1475,8 @@ async fn replayed_reasoning_item_shows_raw_reasoning_when_enabled() {
     chat.handle_thread_session(crate::session_state::ThreadSessionState {
         read_only_history: false,
         thread_settings_confirmed: true,
-        primary_environment_cwd: None,
+        confirmed_permissions: None,
+        default_environment_cwd: None,
         daybreak_enabled: false,
         windows_sandbox_host: crate::app::WindowsSandboxHost::Local,
         thread_id: ThreadId::new(),
@@ -1362,7 +1490,7 @@ async fn replayed_reasoning_item_shows_raw_reasoning_when_enabled() {
         approvals_reviewer: ApprovalsReviewer::User,
         permission_profile: PermissionProfile::read_only(),
         active_permission_profile: None,
-        cwd: test_project_path().abs(),
+        cwd: test_project_path().abs().into(),
         runtime_workspace_roots: Vec::new(),
         instruction_source_paths: Vec::new(),
         reasoning_effort: None,
@@ -1510,22 +1638,25 @@ async fn deferred_mcp_lifecycle_events_keep_fifo_after_stream_finishes() {
         chat.history_render_mode(),
     ));
 
-    chat.on_mcp_tool_call_started(AppServerThreadItemPayload::McpToolCall {
-        environment_id: None,
-        id: "mcp-deferred".to_string(),
-        server: "copilot-bridge".to_string(),
-        tool: "copilot".to_string(),
-        status: codex_app_server_protocol::McpToolCallStatus::InProgress,
-        arguments: json!({"action": "wait"}),
-        app_context: None,
-        mcp_app_resource_uri: None,
-        mcp_app_ui: None,
-        plugin_id: None,
-        read_only_hint: None,
-        result: None,
-        error: None,
-        duration_ms: None,
-    });
+    chat.on_mcp_tool_call_started(
+        AppServerThreadItemPayload::McpToolCall {
+            environment_id: None,
+            id: "mcp-deferred".to_string(),
+            server: "copilot-bridge".to_string(),
+            tool: "copilot".to_string(),
+            status: codex_app_server_protocol::McpToolCallStatus::InProgress,
+            arguments: json!({"action": "wait"}),
+            app_context: None,
+            mcp_app_resource_uri: None,
+            mcp_app_ui: None,
+            plugin_id: None,
+            read_only_hint: None,
+            result: None,
+            error: None,
+            duration_ms: None,
+        },
+        "turn".into(),
+    );
     assert!(!chat.interrupts.is_empty());
 
     chat.stream_controller = None;
@@ -1574,6 +1705,7 @@ async fn live_reasoning_summary_is_not_rendered_twice_when_item_completes() {
             thread_id: "thread-1".to_string(),
             turn: AppServerTurn {
                 id: "turn-1".to_string(),
+                client_turn_id: None,
                 root_turn_id: None,
                 items_view: codex_app_server_protocol::TurnItemsView::Full,
                 items: Vec::new(),
@@ -1635,6 +1767,7 @@ async fn live_reasoning_summary_drops_empty_parts_without_losing_content() {
             thread_id: "thread-1".to_string(),
             turn: AppServerTurn {
                 id: "turn-1".to_string(),
+                client_turn_id: None,
                 root_turn_id: None,
                 items_view: codex_app_server_protocol::TurnItemsView::Full,
                 items: Vec::new(),
@@ -1801,6 +1934,31 @@ async fn replayed_in_progress_turn_marks_task_running() {
                 std::iter::from_fn(|| rx.try_recv().ok())
                     .all(|event| !matches!(event, AppEvent::Exit(_)))
             );
+
+            let input = chat.capture_thread_input_state();
+            chat.restore_reconnected_input(input, &[]);
+            replay_entered_review_mode(&mut chat, "current changes");
+            let idle = ServerNotification::ThreadStatusChanged(
+                codex_app_server_protocol::ThreadStatusChangedNotification {
+                    thread_id: chat.thread_id.unwrap().to_string(),
+                    status: codex_app_server_protocol::ThreadStatus::Idle,
+                },
+            );
+            chat.bottom_pane
+                .reset_status_timer(std::time::Duration::from_secs(/*secs*/ 125));
+            chat.handle_server_notification(idle.clone(), /*replay_kind*/ None);
+            assert!(!chat.bottom_pane.is_task_running());
+
+            super::helpers::handle_turn_completed(&mut chat, "turn-1", /*duration_ms*/ None);
+            let completion = drain_insert_history(&mut rx)
+                .into_iter()
+                .map(|lines| lines_to_single_string(&lines))
+                .collect::<String>();
+            assert!(completion.contains("Worked for 2m 5s"), "{completion}");
+
+            handle_turn_started(&mut chat, "turn-2");
+            chat.handle_server_notification(idle, /*replay_kind*/ None);
+            assert!(chat.bottom_pane.is_task_running());
         }
     }
 }

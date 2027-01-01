@@ -2,6 +2,7 @@
 
 use super::thread_processor::unsupported_thread_store_operation;
 use super::*;
+use codex_protocol::protocol::ThreadSource;
 
 impl ThreadRequestProcessor {
     pub(crate) async fn thread_delete(
@@ -36,17 +37,54 @@ impl ThreadRequestProcessor {
         let thread_id = ThreadId::from_string(&params.thread_id)
             .map_err(|err| invalid_request(format!("invalid thread id: {err}")))?;
 
-        let thread_ids = self.state_db_spawn_subtree_thread_ids(thread_id).await?;
+        let mut thread_ids = self.state_db_spawn_subtree_thread_ids(thread_id).await?;
 
+        let local_store = self.local_store();
+        let includes_saved_side_chats = params
+            .saved_side_chat_ids
+            .as_ref()
+            .is_some_and(|children| !children.is_empty());
+        for child in params.saved_side_chat_ids.into_iter().flatten() {
+            if local_store.is_none() {
+                return Err(invalid_request(
+                    "saved side chat deletion requires a local thread store",
+                ));
+            }
+            let child = ThreadId::from_string(&child)
+                .map_err(|err| invalid_request(format!("invalid saved side chat id: {err}")))?;
+            let saved = self
+                .thread_store
+                .read_thread(StoreReadThreadParams {
+                    thread_id: child,
+                    include_archived: true,
+                    include_history: false,
+                })
+                .await
+                .map_err(thread_store_delete_error)?;
+            if saved.attached_to_thread_id != Some(thread_id)
+                || saved.forked_from_id != Some(thread_id)
+                || !matches!(
+                    saved.thread_source.as_ref(),
+                    Some(ThreadSource::Feature(source)) if source == ThreadSource::TUI_SIDE_CHAT
+                )
+            {
+                return Err(invalid_request(format!(
+                    "Thread {child} is an attachment outside the TUI sidebar for {thread_id}. Remove it before deleting the conversation."
+                )));
+            }
+            for id in self.state_db_spawn_subtree_thread_ids(child).await? {
+                if !thread_ids.contains(&id) {
+                    thread_ids.push(id);
+                }
+            }
+        }
+        // After a failed batch cleanup the only remaining evidence of the root may
+        // be a saved side chat. Count it only after verifying its parent and source.
         self.validate_root_thread_delete(thread_id, thread_ids.len() > 1)
             .await?;
-        if let Some(store) = self
-            .thread_store
-            .as_any()
-            .downcast_ref::<LocalThreadStore>()
-        {
+        if let Some(store) = local_store {
             store
-                .ensure_no_attached_threads(&thread_ids)
+                .preflight_delete_threads(&thread_ids, includes_saved_side_chats)
                 .await
                 .map_err(thread_store_delete_error)?;
         }
@@ -105,31 +143,44 @@ impl ThreadRequestProcessor {
             .await
         {
             Ok(_) => Ok(()),
-            Err(ThreadStoreError::ThreadNotFound { .. }) => {
+            Err(error)
+                if matches!(&error, ThreadStoreError::ThreadNotFound { .. })
+                    || matches!(
+                        &error,
+                        ThreadStoreError::InvalidRequest { message }
+                            if message == &format!("no rollout found for thread id {thread_id}")
+                    ) =>
+            {
                 if has_descendants {
                     return Ok(());
                 }
-                let Some(state_db) = self.state_db.as_ref() else {
-                    return Err(thread_store_delete_error(
-                        ThreadStoreError::ThreadNotFound { thread_id },
-                    ));
-                };
-                if state_db
-                    .get_thread(thread_id)
-                    .await
-                    .map_err(|err| {
-                        internal_error(format!(
-                            "failed to read app-server state for {thread_id}: {err}"
-                        ))
-                    })?
-                    .is_some()
+                if let Some(state_db) = self.state_db.as_ref()
+                    && state_db
+                        .has_thread_deletion_state(thread_id)
+                        .await
+                        .map_err(|err| {
+                            internal_error(format!(
+                                "failed to read app-server state for {thread_id}: {err}"
+                            ))
+                        })?
                 {
-                    Ok(())
-                } else {
-                    Err(thread_store_delete_error(
-                        ThreadStoreError::ThreadNotFound { thread_id },
-                    ))
+                    return Ok(());
                 }
+
+                if let Some(local_store) = self.local_store()
+                    && local_store
+                        .has_owned_thread_images(thread_id)
+                        .await
+                        .map_err(|error| {
+                            internal_error(format!(
+                                "failed to inspect thread image owners: {error}"
+                            ))
+                        })?
+                {
+                    return Ok(());
+                }
+
+                Err(thread_store_delete_error(error))
             }
             Err(err) => Err(thread_store_delete_error(err)),
         }

@@ -20,11 +20,10 @@ use codex_protocol::models::ActivePermissionProfile;
 use codex_protocol::models::PermissionProfile;
 use codex_protocol::openai_models::ReasoningEffort as ReasoningEffortConfig;
 use codex_protocol::request_permissions::RequestPermissionsResponse;
-use serde::Serialize;
-use serde::Serializer;
+use codex_utils_path_uri::PathUri;
 use serde_json::Value;
 
-/// Keeps ICE credentials out of command diagnostics and session recordings.
+/// Keeps ICE credentials out of command diagnostics.
 /// Convert back to a string only at the media signaling boundary.
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct RealtimeSdp(String);
@@ -47,16 +46,7 @@ impl fmt::Debug for RealtimeSdp {
     }
 }
 
-impl Serialize for RealtimeSdp {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        serializer.serialize_str("<redacted>")
-    }
-}
-
-/// Keeps spoken answers out of command diagnostics and session recordings.
+/// Keeps spoken answers out of command diagnostics.
 /// Convert back to a string only at the app-server signaling boundary.
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct RealtimeSpeechText(String);
@@ -85,16 +75,7 @@ impl fmt::Debug for RealtimeSpeechText {
     }
 }
 
-impl Serialize for RealtimeSpeechText {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        serializer.serialize_str("<redacted>")
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CloudSubmissionIntent {
     /// Use the TUI's known turn for explicit operations such as safety retries.
     UseKnownTurn,
@@ -107,7 +88,7 @@ pub(crate) enum CloudSubmissionIntent {
 }
 
 #[allow(clippy::large_enum_variant)]
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) enum AppCommand {
     Interrupt,
     CleanBackgroundTerminals,
@@ -174,22 +155,28 @@ pub(crate) enum AppCommand {
         content: Option<Value>,
         meta: Option<Value>,
     },
+    /// A sign-in reply can race resolution by another client.
+    ResolveAppSignIn {
+        server_name: String,
+        request_id: AppServerRequestId,
+        decision: McpServerElicitationAction,
+    },
     ResolveUserVerification {
         server_name: String,
         request_id: AppServerRequestId,
         response: UserVerificationResponse,
     },
     UserInputAnswer {
-        id: String,
+        id: AppServerRequestId,
         response: ToolRequestUserInputResponse,
     },
     RequestPermissionsResponse {
-        id: String,
+        id: AppServerRequestId,
         response: RequestPermissionsResponse,
     },
     ReloadUserConfig,
     ListSkills {
-        cwds: Vec<PathBuf>,
+        cwd: PathUri,
         force_reload: bool,
     },
     Compact,
@@ -204,18 +191,11 @@ pub(crate) enum AppCommand {
     },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum UserVerificationResponse {
-    Accept {
-        // AppCommand serialization is used by session recording, not the RPC wire response.
-        // The controller serializes the assertion only into McpServerElicitationRequestResponse.
-        #[serde(skip_serializing)]
-        proof: UserVerificationProof,
-    },
+    Accept { proof: UserVerificationProof },
     Cancel,
-    Failed {
-        error: UserVerificationErrorDetails,
-    },
+    Failed { error: UserVerificationErrorDetails },
 }
 
 /// Carries only a safe display message and the closed native error category.
@@ -226,6 +206,15 @@ pub(crate) struct UserVerificationFailure {
 }
 
 impl AppCommand {
+    pub(crate) fn realtime_thread_id(&self) -> Option<ThreadId> {
+        match self {
+            Self::RealtimeConversationStart { thread_id, .. }
+            | Self::RealtimeConversationStop { thread_id }
+            | Self::RealtimeConversationSpeech { thread_id, .. } => Some(*thread_id),
+            _ => None,
+        }
+    }
+
     pub(crate) fn interrupt() -> Self {
         Self::Interrupt
     }
@@ -343,12 +332,15 @@ impl AppCommand {
         }
     }
 
-    pub(crate) fn user_input_answer(id: String, response: ToolRequestUserInputResponse) -> Self {
+    pub(crate) fn user_input_answer(
+        id: AppServerRequestId,
+        response: ToolRequestUserInputResponse,
+    ) -> Self {
         Self::UserInputAnswer { id, response }
     }
 
     pub(crate) fn request_permissions_response(
-        id: String,
+        id: AppServerRequestId,
         response: RequestPermissionsResponse,
     ) -> Self {
         Self::RequestPermissionsResponse { id, response }
@@ -358,8 +350,8 @@ impl AppCommand {
         Self::ReloadUserConfig
     }
 
-    pub(crate) fn list_skills(cwds: Vec<PathBuf>, force_reload: bool) -> Self {
-        Self::ListSkills { cwds, force_reload }
+    pub(crate) fn list_skills(cwd: PathUri, force_reload: bool) -> Self {
+        Self::ListSkills { cwd, force_reload }
     }
 
     pub(crate) fn compact() -> Self {

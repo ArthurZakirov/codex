@@ -10,6 +10,7 @@ use super::SelectionOutput;
 use crate::clipboard_copy::CopyFormat;
 use crate::terminal_hyperlinks::HyperlinkLine;
 use crate::terminal_hyperlinks::LogicalLineSource;
+use crate::terminal_hyperlinks::bidi;
 use std::collections::BTreeMap;
 use std::ops::Range;
 use std::ops::RangeInclusive;
@@ -24,6 +25,7 @@ pub(crate) struct TableLine {
     pub(crate) table: Arc<[&'static str]>,
     // Exclusive column boundaries shared by every visual line in the grid.
     pub(crate) grid_columns: Option<Arc<[usize]>>,
+    pub(crate) rtl_width: Option<usize>,
     /// Body row displayed by this occurrence of a stacked record.
     pub(crate) record_row: Option<usize>,
     fragments: Vec<Fragment>,
@@ -69,6 +71,10 @@ impl TableLine {
         Some(first.output.start..last.output.end)
     }
 
+    pub(crate) fn has_separate_label(&self) -> bool {
+        self.record_row.is_some() && self.fragments.iter().all(|fragment| fragment.row != 0)
+    }
+
     pub(crate) fn source_fragments(
         &self,
     ) -> impl Iterator<Item = (&Range<usize>, &LogicalLineSource)> {
@@ -90,6 +96,7 @@ impl TableLine {
         Self {
             table: Arc::clone(table),
             grid_columns: None,
+            rtl_width: None,
             record_row: None,
             fragments: Vec::new(),
         }
@@ -106,18 +113,25 @@ pub(crate) fn annotate_cell(
     for (line, copy) in lines.iter_mut().zip(copies) {
         let mut source = LogicalLineSource::from_line(&line.line);
         source.copy = Some(Arc::new(copy));
+        line.source = Some(source);
+    }
+    // Resolve each cell as a paragraph before wrapping splits it across grid rows.
+    bidi::prepare_message(lines);
+    bidi::resolve_paragraphs(lines);
+    for line in lines {
+        let Some(source) = line.source.take() else {
+            continue;
+        };
         attach(
             line,
             Some(TableLine {
-                table: Arc::clone(table),
-                grid_columns: None,
-                record_row: None,
                 fragments: vec![Fragment {
                     output: source.range.clone(),
                     row,
                     column,
                     source,
                 }],
+                ..TableLine::empty(table)
             }),
         );
     }
@@ -220,7 +234,10 @@ pub(super) fn render(
                 .and_then(|copy| copy.table.as_ref())
                 .is_some_and(|table| table.fragments.is_empty())
     });
-    let standalone = rectangle.is_none() && cells.len() == 1 && !includes_separator;
+    let standalone = !matches!(output, SelectionOutput::Blocks(_))
+        && rectangle.is_none()
+        && cells.len() == 1
+        && !includes_separator;
     if entire_selection
         && standalone
         && let Some(parts) = cells.values().next()

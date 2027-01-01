@@ -233,62 +233,6 @@ ON CONFLICT(child_thread_id) DO UPDATE SET
             .await
     }
 
-    /// Find a direct spawned child of `parent_thread_id` by canonical agent path.
-    pub async fn find_thread_spawn_child_by_path(
-        &self,
-        parent_thread_id: ThreadId,
-        agent_path: &str,
-    ) -> anyhow::Result<Option<ThreadId>> {
-        let rows = sqlx::query(
-            r#"
-SELECT threads.id
-FROM thread_spawn_edges
-JOIN threads ON threads.id = thread_spawn_edges.child_thread_id
-WHERE thread_spawn_edges.parent_thread_id = ?
-  AND threads.agent_path = ?
-ORDER BY threads.id
-LIMIT 2
-            "#,
-        )
-        .bind(parent_thread_id.to_string())
-        .bind(agent_path)
-        .fetch_all(self.pool.as_ref())
-        .await?;
-        one_thread_id_from_rows(rows, agent_path)
-    }
-
-    /// Find a spawned descendant of `root_thread_id` by canonical agent path.
-    pub async fn find_thread_spawn_descendant_by_path(
-        &self,
-        root_thread_id: ThreadId,
-        agent_path: &str,
-    ) -> anyhow::Result<Option<ThreadId>> {
-        let rows = sqlx::query(
-            r#"
-WITH RECURSIVE subtree(child_thread_id) AS (
-    SELECT child_thread_id
-    FROM thread_spawn_edges
-    WHERE parent_thread_id = ?
-    UNION ALL
-    SELECT edge.child_thread_id
-    FROM thread_spawn_edges AS edge
-    JOIN subtree ON edge.parent_thread_id = subtree.child_thread_id
-)
-SELECT threads.id
-FROM subtree
-JOIN threads ON threads.id = subtree.child_thread_id
-WHERE threads.agent_path = ?
-ORDER BY threads.id
-LIMIT 2
-            "#,
-        )
-        .bind(root_thread_id.to_string())
-        .bind(agent_path)
-        .fetch_all(self.pool.as_ref())
-        .await?;
-        one_thread_id_from_rows(rows, agent_path)
-    }
-
     async fn list_thread_spawn_children_matching(
         &self,
         parent_thread_id: ThreadId,
@@ -870,6 +814,24 @@ WHERE id = ?
         Ok(result.rows_affected() > 0)
     }
 
+    /// Save an already allocated timestamp. A delayed write or retry must never
+    /// advance the thread past a newer action.
+    pub async fn apply_allocated_thread_recency_at(
+        &self,
+        thread_id: ThreadId,
+        recency_at: DateTime<Utc>,
+    ) -> anyhow::Result<bool> {
+        let result = sqlx::query(
+            "UPDATE threads SET recency_at = MAX(recency_at, ?), recency_at_ms = MAX(recency_at_ms, ?) WHERE id = ?",
+        )
+        .bind(datetime_to_epoch_seconds(recency_at))
+        .bind(datetime_to_epoch_millis(recency_at))
+        .bind(thread_id.to_string())
+        .execute_with_busy_retry(self.pool.as_ref())
+        .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
     /// Allocate a persisted `updated_at` value for thread-list cursor ordering.
     ///
     /// We keep a process-local high-water mark so hot rollout writes can get unique,
@@ -883,7 +845,8 @@ WHERE id = ?
         allocate_thread_timestamp(self.thread_updated_at_millis.as_ref(), updated_at)
     }
 
-    fn allocate_thread_recency_at(
+    /// Reserve the ordering timestamp before scheduling a deferred recency write.
+    pub fn allocate_thread_recency_at(
         &self,
         recency_at: DateTime<Utc>,
     ) -> anyhow::Result<DateTime<Utc>> {
@@ -1207,6 +1170,24 @@ ON CONFLICT(id) DO UPDATE SET
         Ok(())
     }
 
+    /// Finish an interrupted archive without overwriting a newer selection or chat metadata.
+    pub async fn repair_archived_rollout(
+        &self,
+        selected: &crate::ThreadMetadata,
+        archived: &Path,
+    ) -> anyhow::Result<()> {
+        sqlx::query(
+            "UPDATE threads SET rollout_path = ?, archived = 1, archived_at = updated_at
+             WHERE id = ? AND rollout_path = ? AND archived = 0",
+        )
+        .bind(archived.display().to_string())
+        .bind(selected.id.to_string())
+        .bind(selected.rollout_path.display().to_string())
+        .execute_with_busy_retry(self.pool.as_ref())
+        .await?;
+        Ok(())
+    }
+
     /// Mark a thread as archived using the underlying database.
     pub async fn mark_archived(
         &self,
@@ -1252,6 +1233,17 @@ ON CONFLICT(id) DO UPDATE SET
             );
         }
         self.upsert_thread(&metadata).await
+    }
+
+    /// A saved row or incoming spawn edge lets a failed deletion be retried by ID or parent.
+    pub async fn has_thread_deletion_state(&self, id: ThreadId) -> anyhow::Result<bool> {
+        Ok(sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM threads WHERE id = ?1)
+                 OR EXISTS(SELECT 1 FROM thread_spawn_edges WHERE child_thread_id = ?1)",
+        )
+        .bind(id.to_string())
+        .fetch_one(self.pool.as_ref())
+        .await?)
     }
 
     /// Delete a thread and all associated state by id.
@@ -1314,26 +1306,6 @@ ON CONFLICT(id) DO UPDATE SET
         tx.commit().await?;
 
         Ok(rows_affected)
-    }
-}
-
-fn one_thread_id_from_rows(
-    rows: Vec<sqlx::sqlite::SqliteRow>,
-    agent_path: &str,
-) -> anyhow::Result<Option<ThreadId>> {
-    let mut ids = rows
-        .into_iter()
-        .map(|row| {
-            let id: String = row.try_get("id")?;
-            ThreadId::try_from(id).map_err(anyhow::Error::from)
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    match ids.len() {
-        0 => Ok(None),
-        1 => Ok(ids.pop()),
-        _ => Err(anyhow::anyhow!(
-            "multiple agents found for canonical path `{agent_path}`"
-        )),
     }
 }
 
@@ -1559,7 +1531,7 @@ pub(super) fn extract_memory_mode(items: &[RolloutItem]) -> Option<String> {
         | RolloutItem::DynamicToolsUpdated { .. }
         | RolloutItem::SecurityRiskScore(_)
         | RolloutItem::TokenUsageRecord(_)
-        | RolloutItem::EventMsg(_) => None,
+        | RolloutItem::EventMsg { .. } => None,
     })
 }
 
@@ -3807,6 +3779,17 @@ mod tests {
             datetime_to_epoch_millis(persisted.recency_at),
             datetime_to_epoch_millis(touched_at) + 1
         );
+
+        // A delayed steer and its retry cannot pass a newer action.
+        let earlier = runtime.allocate_thread_recency_at(Utc::now()).unwrap();
+        let later = runtime.allocate_thread_recency_at(earlier).unwrap();
+        let apply = |at| runtime.apply_allocated_thread_recency_at(thread_id, at);
+        apply(later).await.unwrap();
+        apply(earlier).await.unwrap();
+        apply(earlier).await.unwrap();
+        let mut expected = persisted;
+        expected.recency_at = later;
+        assert_eq!(runtime.get_thread(thread_id).await.unwrap(), Some(expected));
     }
 
     #[tokio::test]

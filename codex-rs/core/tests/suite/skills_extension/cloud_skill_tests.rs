@@ -163,12 +163,12 @@ text({ names: result.skills.map(skill => skill.name), warnings: result.warnings,
         })),
         |config: &Config| SkillsExtensionConfig {
             include_instructions: config.include_skill_instructions,
+            catalog_layout: config.skill_catalog_layout,
             catalog_deltas_enabled: config.features.enabled(Feature::SkillCatalogDeltas),
             omit_descriptions: false,
             max_context_tokens: config.skill_max_context_tokens,
             bundled_skills_enabled: false,
             cloud_skill_enabled: true,
-            shadow_selection_enabled: false,
         },
     );
     let chatgpt_base_url = server.uri();
@@ -508,12 +508,12 @@ async fn production_turn_aliases_discovered_singleton_cloud_locator() -> Result<
         })),
         |config: &Config| SkillsExtensionConfig {
             include_instructions: config.include_skill_instructions,
+            catalog_layout: config.skill_catalog_layout,
             catalog_deltas_enabled: config.features.enabled(Feature::SkillCatalogDeltas),
             omit_descriptions: false,
             max_context_tokens: config.skill_max_context_tokens,
             bundled_skills_enabled: false,
             cloud_skill_enabled: true,
-            shadow_selection_enabled: false,
         },
     );
     let chatgpt_base_url = server.uri();
@@ -599,12 +599,12 @@ async fn cloud_skill_reads_run_in_parallel() -> Result<()> {
         })),
         |config: &Config| SkillsExtensionConfig {
             include_instructions: config.include_skill_instructions,
+            catalog_layout: config.skill_catalog_layout,
             catalog_deltas_enabled: config.features.enabled(Feature::SkillCatalogDeltas),
             omit_descriptions: false,
             max_context_tokens: config.skill_max_context_tokens,
             bundled_skills_enabled: false,
             cloud_skill_enabled: true,
-            shadow_selection_enabled: false,
         },
     );
     let chatgpt_base_url = server.uri();
@@ -724,12 +724,12 @@ async fn cloud_skill_can_read_referenced_resource_without_an_executor() -> Resul
         SkillProviders::new().with_cloud_provider(provider.clone()),
         |config: &Config| SkillsExtensionConfig {
             include_instructions: config.include_skill_instructions,
+            catalog_layout: config.skill_catalog_layout,
             catalog_deltas_enabled: config.features.enabled(Feature::SkillCatalogDeltas),
             omit_descriptions: false,
             max_context_tokens: config.skill_max_context_tokens,
             bundled_skills_enabled: false,
             cloud_skill_enabled: true,
-            shadow_selection_enabled: false,
         },
     );
     let chatgpt_base_url = responses_server.uri();
@@ -822,7 +822,16 @@ async fn cloud_skill_can_read_referenced_resource_without_an_executor() -> Resul
     let requests = response_mock.requests();
     assert_eq!(requests.len(), 5);
     let first_request = &requests[0];
-    assert!(first_request.tool_by_name("skills", "list").is_some());
+    let list_tool = first_request
+        .tool_by_name("skills", "list")
+        .ok_or_else(|| anyhow::anyhow!("skills.list should be available"))?;
+    let parameters = &list_tool["parameters"];
+    assert!(parameters["properties"].get("authority").is_some());
+    assert!(
+        parameters
+            .get("required")
+            .is_none_or(|fields| fields == &json!([]))
+    );
     let read_tool = first_request
         .tool_by_name("skills", "read")
         .ok_or_else(|| anyhow::anyhow!("skills.read should be available"))?;

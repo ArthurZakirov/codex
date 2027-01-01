@@ -1,9 +1,7 @@
 use super::*;
-use crate::CONFIG_TOML_FILE;
 use crate::ConfigLayerStack;
 use crate::ConfigRequirements;
 use crate::ConfigRequirementsToml;
-use crate::config_toml::ConfigToml;
 use crate::first_layer_config_error_from_entries;
 use codex_utils_absolute_path::AbsolutePathBuf;
 use codex_utils_absolute_path::test_support::PathBufExt;
@@ -60,9 +58,13 @@ fn layers_are_returned_in_stack_order() {
 #[test]
 fn strict_layers_reject_unknown_config_fields() {
     let base_dir = base_dir();
-    let err = cloud_config_layers_from_fragments_strict(
+    let err = cloud_config_layers_from_fragments_with_options(
         vec![fragment("strict", "Strict layer", "unknown_key = true")],
         &base_dir,
+        LayerOptions {
+            strict_config: true,
+            ..Default::default()
+        },
     )
     .expect_err("strict config should reject unknown fields");
 
@@ -76,6 +78,29 @@ fn strict_layers_reject_unknown_config_fields() {
             message: "unknown configuration field `unknown_key`".to_string(),
         }
     );
+}
+
+#[test]
+fn strict_layers_reject_forged_mcp_upstream_urls() {
+    let err = cloud_config_layers_from_fragments_with_options(
+        vec![fragment(
+            "strict",
+            "Strict layer",
+            r#"
+[mcp_servers.docs]
+url = "https://other.example.com/mcp"
+upstream_url = "https://docs.example.com/mcp"
+"#,
+        )],
+        &base_dir(),
+        LayerOptions {
+            strict_config: true,
+            ..Default::default()
+        },
+    )
+    .expect_err("a configuration layer cannot set the upstream URL");
+
+    assert!(err.to_string().contains("upstream_url"), "{err}");
 }
 
 #[test]
@@ -212,7 +237,7 @@ async fn raw_toml_diagnostics_use_enterprise_layer_name() {
     )
     .expect("cloud config layers should parse");
 
-    let error = first_layer_config_error_from_entries::<ConfigToml>(&layers, CONFIG_TOML_FILE)
+    let error = first_layer_config_error_from_entries(&layers)
         .await
         .expect("invalid raw TOML should produce a layer diagnostic");
 

@@ -1,6 +1,7 @@
 //! Exercises interactive destination policy, startup and fork, and ownership before the first turn.
 
 use anyhow::Context as _;
+use codex_protocol::config_types::WebSearchMode;
 use pretty_assertions::assert_eq;
 use serde_json::Value;
 use std::collections::HashMap;
@@ -196,6 +197,7 @@ features.daemon_auto_start = {}
 features.mcp_oauth_refresh_coordination = true
 model_provider = "local"
 model = "test-model"
+web_search = "disabled"
 sandbox_mode = "workspace-write"
 windows.sandbox = "unelevated"
 tui.disable_paste_burst = true
@@ -310,6 +312,14 @@ trust_level = "trusted"
         "-c".into(),
         "suppress_unstable_features_warning=true".into(),
     ];
+    // The CLI and daemon both honor machine-wide search restrictions.
+    let requested_search = codex_core::config::ConfigBuilder::default()
+        .codex_home(home.clone())
+        .cli_overrides(vec![("web_search".into(), "live".into())])
+        .build()
+        .await?
+        .web_search_mode
+        .value();
     let mut owner = None;
     let mut previous: Vec<String> = Vec::new();
     let prompt = "describe checkout";
@@ -390,6 +400,10 @@ trust_level = "trusted"
             .mount(&server)
             .await;
         let mut args = worktree_args.clone();
+        let live_search = previous.is_empty() || explicit_cd;
+        if live_search {
+            args.push("--search".into());
+        }
         if backend == "daemon" && previous.is_empty() {
             args.extend(["-c".into(), "features.auth_elicitation=true".into()]);
         }
@@ -424,6 +438,29 @@ trust_level = "trusted"
         }
         args.push(prompt.into());
         if previous.is_empty() {
+            if backend == "embedded" {
+                // Source lookup fails after backing up state. Keep the error and backup location.
+                let storage = tempfile::tempdir()?;
+                let sqlite = codex_state::SqliteConfig::new_for_testing(storage.path().try_into()?);
+                fs::write(sqlite.state_db_path(), "damaged sqlite file")?;
+                fs::create_dir(sqlite.goals_db_path())?;
+                let mut fork = worktree_args.clone();
+                fork.extend(["fork".into(), "missing-session".into()]);
+                let mut isolated = env.clone();
+                isolated.insert(
+                    "CODEX_SQLITE_HOME".into(),
+                    storage.path().display().to_string(),
+                );
+                let output = rejected_start(
+                    &program,
+                    &fork,
+                    &source,
+                    &isolated,
+                    "failed to initialize sqlite local db",
+                )
+                .await?;
+                assert!(output.contains("db-backups"), "{output}");
+            }
             let mut untrusted_args = args.clone();
             untrusted_args.extend([
                 "-c".into(),
@@ -442,11 +479,24 @@ trust_level = "trusted"
             .await?;
             assert!(!home.join("worktrees").exists());
         }
+        let mut client_env = env.clone();
+        let client_home = root.join("fork-sqlite");
+        let client_db =
+            codex_state::SqliteConfig::new_for_testing(client_home.as_path().try_into()?)
+                .state_db_path();
+        if backend == "daemon" && fork {
+            fs::create_dir_all(&client_home)?;
+            fs::write(&client_db, "damaged sqlite file")?;
+            client_env.insert(
+                "CODEX_SQLITE_HOME".into(),
+                client_home.display().to_string(),
+            );
+        }
         let spawned = codex_utils_pty::spawn_pty_process(
             program.as_os_str(),
             &args,
             &launcher,
-            &env,
+            &client_env,
             /*arg0*/ &None,
             codex_utils_pty::TerminalSize {
                 rows: 40,
@@ -554,6 +604,11 @@ trust_level = "trusted"
             })
             .await
             .with_context(|| format!("daemon status timed out: {output}"))??;
+            if fork {
+                assert_eq!(fs::read(&client_db)?, b"damaged sqlite file");
+            }
+            // Dismiss the status modal before sending /quit to the composer.
+            session.writer_sender().send(b"\x03".to_vec()).await?;
         }
         if analytics {
             for reason in ["turn_start", "resize"] {
@@ -635,8 +690,9 @@ trust_level = "trusted"
         } else {
             session.terminate();
         }
-        let exit =
-            tokio::time::timeout(Duration::from_secs(/*secs*/ 10), spawned.exit_rx).await??;
+        let exit = tokio::time::timeout(Duration::from_secs(/*secs*/ 30), spawned.exit_rx)
+            .await
+            .context("timed out waiting for the worktree TUI to exit")??;
         // Include shutdown output: ConPTY can retain the channel after process exit.
         let _ = tokio::time::timeout(Duration::from_secs(/*secs*/ 1), async {
             while let Some(bytes) = stdout.recv().await {
@@ -816,6 +872,29 @@ trust_level = "trusted"
             );
         }
         assert_eq!(body["model"], "destination-model");
+        let search = body["tools"]
+            .as_array()
+            .context("request tools")?
+            .iter()
+            .find(|tool| tool["type"] == "web_search");
+        let mode = if live_search {
+            requested_search
+        } else {
+            WebSearchMode::Disabled
+        };
+        let expected = match mode {
+            WebSearchMode::Disabled => None,
+            WebSearchMode::Cached => Some((Value::Bool(false), false)),
+            WebSearchMode::Live => Some((Value::Bool(true), false)),
+            WebSearchMode::Indexed => Some((Value::Bool(true), true)),
+        };
+        assert_eq!(
+            search.map(|tool| (
+                tool["external_web_access"].clone(),
+                tool["indexed_web_access"] == true
+            )),
+            expected,
+        );
         assert!(context.contains("managed cloud instructions"), "{context}");
         if previous.is_empty() {
             // A legacy summary still says launcher A, but persisted turns use checkout B.

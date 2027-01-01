@@ -13,18 +13,24 @@ use crate::mention_codec::is_mention_name_char;
 use crate::mention_codec::parse_linked_tool_mention;
 use crate::skills_helpers::skill_description;
 use crate::skills_helpers::skill_display_name;
+use codex_app_server_protocol::SkillErrorInfo;
 use codex_app_server_protocol::SkillMetadata;
-use codex_app_server_protocol::SkillsListEntry;
 use codex_app_server_protocol::SkillsListResponse;
 use codex_connectors::AppInfo;
 use codex_protocol::parse_command::ParsedCommand;
-use codex_utils_absolute_path::AbsolutePathBuf;
 use codex_utils_path_uri::LegacyAppPathString;
 use codex_utils_path_uri::PathUri;
 use codex_utils_plugins::mention_syntax::PLUGIN_TEXT_MENTION_SIGIL;
 use codex_utils_plugins::mention_syntax::TOOL_MENTION_SIGIL;
 
 impl ChatWidget {
+    pub(crate) fn set_cloud_account_skills(
+        &mut self,
+        skills: impl Into<crate::bottom_pane::CloudSkillList>,
+    ) {
+        self.bottom_pane.set_cloud_account_skills(skills.into());
+    }
+
     pub(crate) fn open_skills_list(&mut self) {
         self.insert_str("$");
     }
@@ -143,10 +149,26 @@ impl ChatWidget {
         self.add_info_message(summary, /*hint*/ None);
     }
 
-    pub(crate) fn set_skills_from_response(&mut self, response: &SkillsListResponse) {
-        let skills = skills_for_cwd(&self.config.cwd, &response.data);
+    /// Updates skills for the displayed session and returns its load errors.
+    pub(crate) fn set_skills_from_response(
+        &mut self,
+        response: SkillsListResponse,
+    ) -> Vec<SkillErrorInfo> {
+        let (skills, errors) = response
+            .data
+            .into_iter()
+            .find(|entry| {
+                crate::app_server_session::decode_thread_cwd(
+                    &LegacyAppPathString::from_path(&entry.cwd),
+                    self.app_server_path_convention,
+                )
+                .is_ok_and(|cwd| cwd == self.current_cwd)
+            })
+            .map(|entry| (entry.skills, entry.errors))
+            .unwrap_or_default();
         self.skills_all = skills;
         self.set_skills(Some(enabled_skills_for_mentions(&self.skills_all)));
+        errors
     }
 
     pub(crate) fn annotate_skill_reads_in_parsed_cmd(
@@ -180,14 +202,6 @@ impl ChatWidget {
     }
 }
 
-fn skills_for_cwd(cwd: &AbsolutePathBuf, skills_entries: &[SkillsListEntry]) -> Vec<SkillMetadata> {
-    skills_entries
-        .iter()
-        .find(|entry| entry.cwd.as_path() == cwd.as_path())
-        .map(|entry| entry.skills.clone())
-        .unwrap_or_default()
-}
-
 fn enabled_skills_for_mentions(skills: &[SkillMetadata]) -> Vec<SkillMetadata> {
     skills
         .iter()
@@ -200,7 +214,23 @@ pub(crate) fn collect_tool_mentions(
     text: &str,
     mention_paths: &HashMap<String, String>,
 ) -> ToolMentions {
-    let mut mentions = extract_tool_mentions_from_text(text);
+    let mut mentions = ToolMentions::default();
+    let mut scan = |section: &str| {
+        let found = extract_tool_mentions_from_text(section);
+        mentions.names.extend(found.names);
+        for (name, path) in found.linked_paths {
+            mentions.linked_paths.entry(name).or_insert(path);
+        }
+    };
+    if let Some(replies) = crate::async_question_reply::parse(text) {
+        for reply in replies {
+            scan(&reply.answer);
+        }
+    } else {
+        for section in codex_skills::mention_sections(text) {
+            scan(&text[section]);
+        }
+    }
     for (name, path) in mention_paths {
         if mentions.names.contains(name) {
             mentions.linked_paths.insert(name.clone(), path.clone());
@@ -314,6 +344,7 @@ pub(crate) fn is_app_mentionable(app: &AppInfo) -> bool {
     app.is_accessible && app.is_enabled
 }
 
+#[derive(Default)]
 pub(crate) struct ToolMentions {
     names: HashSet<String>,
     linked_paths: HashMap<String, String>,
@@ -417,6 +448,32 @@ mod tests {
             is_enabled: true,
             plugin_display_names: Vec::new(),
         }
+    }
+
+    #[test]
+    fn question_quotes_are_inert_but_answers_can_still_mention_skills() {
+        let text =
+            "> Re: Use $prompt?\n\nNo, use $other\n\n> Re: Use [$hidden](app://app)?\n\n$yes";
+        let mentions = collect_tool_mentions(text, &HashMap::new());
+        assert_eq!(
+            mentions.names,
+            HashSet::from(["other".to_string(), "yes".to_string()])
+        );
+        assert!(mentions.linked_paths.is_empty());
+    }
+
+    #[test]
+    fn question_mentions_cannot_cross_answers_or_come_from_a_title() {
+        let text = r#"<send_user_message_question_reply>
+[{"questionItemId":"$id","question":"Use $prompt?","answer":"[$ref]"},
+ {"questionItemId":"b","question":"Next?","answer":"(app://connector-id) [$ok](app://chosen)"}]
+</send_user_message_question_reply>"#;
+        let mentions = collect_tool_mentions(text, &HashMap::new());
+        assert_eq!(mentions.names, HashSet::from(["ref".to_string()]));
+        assert_eq!(
+            mentions.linked_paths,
+            HashMap::from([("ok".to_string(), "app://chosen".to_string())])
+        );
     }
 
     #[test]

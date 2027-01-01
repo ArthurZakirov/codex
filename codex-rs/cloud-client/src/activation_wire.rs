@@ -4,6 +4,20 @@ use bytes::Bytes;
 use prost::Message;
 use std::fmt;
 
+/// Only the structured data from ProtocolError is used to classify an activation rejection.
+#[derive(Clone, Message)]
+#[prost(skip_debug)]
+pub(super) struct ProtocolError {
+    #[prost(message, optional, tag = "2")]
+    pub data: Option<prost_types::Value>,
+}
+
+impl fmt::Debug for ProtocolError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("ProtocolError([redacted])")
+    }
+}
+
 #[derive(Clone, Message)]
 pub(super) struct UpdateConfigRequest {
     #[prost(bool, optional, tag = "7")]
@@ -229,6 +243,10 @@ pub(super) struct Thread {
     pub reasoning_effort: Option<String>,
     #[prost(int64, optional, tag = "24")]
     pub recency_at: Option<i64>,
+    #[prost(message, optional, tag = "25")]
+    pub section: Option<ThreadSection>,
+    #[prost(int64, optional, tag = "26")]
+    pub section_entered_at: Option<i64>,
     #[prost(string, optional, tag = "27")]
     pub session_id: Option<String>,
     #[prost(message, optional, tag = "28")]
@@ -239,6 +257,38 @@ pub(super) struct Thread {
     pub thread_source: Option<String>,
     #[prost(int64, optional, tag = "32")]
     pub updated_at: Option<i64>,
+}
+
+#[derive(Clone, Message, PartialEq, serde::Serialize)]
+#[prost(skip_debug)]
+pub(super) struct ThreadSection {
+    #[prost(message, optional, tag = "1")]
+    pub appearance: Option<ThreadSectionAppearance>,
+    #[prost(string, optional, tag = "2")]
+    pub id: Option<String>,
+    #[prost(string, optional, tag = "3")]
+    pub name: Option<String>,
+}
+
+impl fmt::Debug for ThreadSection {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("ThreadSection([redacted])")
+    }
+}
+
+#[derive(Clone, Message, PartialEq, serde::Serialize)]
+#[prost(skip_debug)]
+pub(super) struct ThreadSectionAppearance {
+    #[prost(string, optional, tag = "1")]
+    pub color: Option<String>,
+    #[prost(string, optional, tag = "2")]
+    pub icon: Option<String>,
+}
+
+impl fmt::Debug for ThreadSectionAppearance {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("ThreadSectionAppearance([redacted])")
+    }
 }
 
 impl fmt::Debug for Thread {

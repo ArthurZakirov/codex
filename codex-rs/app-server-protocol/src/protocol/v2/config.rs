@@ -203,6 +203,7 @@ pub struct AppsDefaultConfig {
 pub struct AppToolConfig {
     pub enabled: Option<bool>,
     pub approval_mode: Option<AppToolApproval>,
+    pub approvals_reviewer: Option<ApprovalsReviewer>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
@@ -298,8 +299,6 @@ pub struct Config {
     pub forced_chatgpt_workspace_id: Option<ForcedChatgptWorkspaceIds>,
     pub forced_login_method: Option<ForcedLoginMethod>,
     pub web_search: Option<WebSearchMode>,
-    /// Effective tools.client_search_provider hint. Model-selected providers take precedence.
-    pub client_search_provider: Option<codex_protocol::openai_models::WebSearchProvider>,
     pub tools: Option<ToolsV2>,
     pub instructions: Option<String>,
     pub developer_instructions: Option<String>,
@@ -393,6 +392,9 @@ pub enum ConfigWriteErrorCode {
 pub struct ConfigReadParams {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub include_layers: bool,
+    /// Return an empty `origins` map when only the configuration values are needed.
+    #[ts(optional = nullable)]
+    pub exclude_origins: Option<bool>,
     /// Optional working directory to resolve project config layers. If specified,
     /// return the effective config as seen from that directory (i.e., including any
     /// project layers between `cwd` and the project/repo root).
@@ -417,6 +419,8 @@ pub struct ConfigReadResponse {
 pub struct ConfigRequirements {
     /// Exact provider selection required by managed policy.
     pub model_provider: Option<String>,
+    /// Permitted inference provider IDs. An empty list permits no inference.
+    pub allowed_model_providers: Option<Vec<String>>,
     /// Complete required provider definitions, using config.toml field names.
     pub model_providers: Option<HashMap<String, JsonValue>>,
     /// Effective login methods after managed, forced-login, and workspace restrictions.
@@ -425,6 +429,8 @@ pub struct ConfigRequirements {
     pub cli_auth_credentials_store: Option<CliAuthCredentialsStoreMode>,
     pub chatgpt_base_url: Option<String>,
     pub additional_developer_instructions: Option<String>,
+    /// Managed workspace announcements in display order.
+    pub workspace_announcements: Option<Vec<WorkspaceAnnouncement>>,
     #[experimental(nested)]
     pub allowed_approval_policies: Option<Vec<AskForApproval>>,
     #[experimental("configRequirements/read.allowedApprovalsReviewers")]
@@ -438,6 +444,11 @@ pub struct ConfigRequirements {
     pub allow_browser_and_computer_use: Option<bool>,
     pub allow_appshots: Option<bool>,
     pub allow_remote_control: Option<bool>,
+    /// Whether managed requirements allow local Codex sessions. Defaults to true,
+    /// including when an older server omits this field.
+    #[serde(default = "default_enabled")]
+    #[ts(as = "Option<_>", optional)]
+    pub allow_local: bool,
     pub computer_use: Option<ComputerUseRequirements>,
     pub browser_use: Option<BrowserUseRequirements>,
     pub in_app_browser: Option<InAppBrowserRequirements>,
@@ -471,6 +482,16 @@ pub enum CliAuthCredentialsStoreMode {
     Keyring,
     Auto,
     Ephemeral,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export_to = "v2/")]
+pub struct WorkspaceAnnouncement {
+    pub id: String,
+    pub message: String,
+    pub title: Option<String>,
+    pub button_label: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema, TS)]
@@ -520,6 +541,7 @@ pub struct OtelRequirements {
     pub trace_exporter: Option<OtelExporter>,
     pub metrics_exporter: Option<OtelExporter>,
     pub span_attributes: Option<HashMap<String, String>>,
+    pub resource_attributes: Option<HashMap<String, String>>,
     pub tracestate: Option<BTreeMap<String, BTreeMap<String, String>>>,
 }
 
@@ -535,6 +557,8 @@ pub struct OtelToolResultLogConfig {
 #[ts(export_to = "v2/", rename_all = "kebab-case")]
 pub enum OtelExporter {
     None,
+    /// Binary OTLP/HTTP to the managed inference gateway using its saved OAuth login.
+    Gateway,
     Statsig,
     OtlpHttp {
         endpoint: String,
@@ -739,6 +763,14 @@ pub struct ConfiguredHookMatcherGroup {
     pub hooks: Vec<ConfiguredHookHandler>,
 }
 
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(rename_all = "camelCase", export_to = "v2/")]
+pub enum ConfiguredHookFailurePolicy {
+    Continue,
+    Block,
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema, TS)]
 #[serde(tag = "type")]
 #[ts(tag = "type", export_to = "v2/")]
@@ -757,6 +789,17 @@ pub enum ConfiguredHookHandler {
         #[serde(rename = "statusMessage")]
         #[ts(rename = "statusMessage")]
         status_message: Option<String>,
+        #[serde(rename = "onFailure")]
+        #[ts(rename = "onFailure")]
+        on_failure: Option<ConfiguredHookFailurePolicy>,
+        /// Request authoritative workspace roots in supported hook events.
+        #[serde(
+            default,
+            rename = "includeWorkspaceRoots",
+            skip_serializing_if = "std::ops::Not::not"
+        )]
+        #[ts(rename = "includeWorkspaceRoots")]
+        include_workspace_roots: bool,
         /// Approximate token threshold for spilling this hook's `additionalContext` to disk.
         /// `null` uses 2,500 tokens; `0` disables spilling for this hook. The threshold is
         /// evaluated against the original context; a spilled preview also includes recovery
@@ -777,6 +820,26 @@ pub enum ConfiguredHookHandler {
         #[serde(rename = "statusMessage")]
         #[ts(rename = "statusMessage")]
         status_message: Option<String>,
+        #[serde(rename = "onFailure")]
+        #[ts(rename = "onFailure")]
+        on_failure: Option<ConfiguredHookFailurePolicy>,
+        /// Request authoritative workspace roots in supported hook events.
+        #[serde(
+            default,
+            rename = "includeWorkspaceRoots",
+            skip_serializing_if = "std::ops::Not::not"
+        )]
+        #[ts(rename = "includeWorkspaceRoots")]
+        include_workspace_roots: bool,
+        /// Approximate token threshold for spilling plaintext `additionalContext` to disk.
+        /// Defaults to 2,500. For MCP hooks, `0` and values above 10,000
+        /// trigger a warning and use 10,000. Command hooks can disable spilling
+        /// with `0` or set a higher threshold. The MCP ceiling mirrors the
+        /// current default tool-output budget and may change in the future.
+        /// Encrypted hook output has a separate byte limit.
+        #[serde(rename = "additionalContextLimit")]
+        #[ts(rename = "additionalContextLimit")]
+        additional_context_limit: Option<usize>,
     },
     #[serde(rename = "prompt")]
     #[ts(rename = "prompt")]

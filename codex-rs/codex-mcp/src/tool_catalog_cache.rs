@@ -372,6 +372,7 @@ impl ToolCatalogTransportIdentity {
             http_headers,
             env_http_headers,
             http_headers_helper,
+            ..
         } = &config.transport
         {
             // Helper output is a dynamic credential identity that cannot be represented by config.
@@ -398,6 +399,7 @@ impl ToolCatalogTransportIdentity {
             hasher.update(
                 serde_json::to_vec(&(
                     url,
+                    &config.upstream_url,
                     bearer_token_env_var,
                     http_headers
                         .as_ref()

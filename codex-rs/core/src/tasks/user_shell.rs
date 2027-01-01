@@ -12,11 +12,11 @@ use uuid::Uuid;
 
 use crate::exec::ExecCapturePolicy;
 use crate::exec::StdoutStream;
-use crate::exec::execute_exec_request;
 use crate::exec_env::create_env;
 use crate::exec_env::inject_apply_patch_env;
 use crate::exec_env::inject_session_env;
 use crate::sandboxing::ExecRequest;
+use crate::sandboxing::execute_env;
 use crate::session::TurnInput;
 use crate::session::turn_context::TurnContext;
 use crate::shell::Shell;
@@ -81,7 +81,7 @@ impl SessionTask for UserShellCommandTask {
     }
 
     async fn run(
-        self: Arc<Self>,
+        self,
         session: Arc<Session>,
         turn_context: Arc<TurnContext>,
         _input: Vec<TurnInput>,
@@ -90,7 +90,7 @@ impl SessionTask for UserShellCommandTask {
         execute_user_shell_command(
             session,
             turn_context,
-            self.command.clone(),
+            self.command,
             self.timeout_ms,
             cancellation_token,
             UserShellCommandMode::StandaloneTurn,
@@ -112,19 +112,6 @@ pub(crate) async fn execute_user_shell_command(
         .services
         .session_telemetry
         .counter("codex.task.user_shell", /*inc*/ 1, &[]);
-
-    if mode == UserShellCommandMode::StandaloneTurn {
-        // Auxiliary mode runs within an existing active turn. That turn already
-        // emitted TurnStarted, so emitting another TurnStarted here would create
-        // duplicate turn lifecycle events and confuse clients.
-        // TODO(ccunningham): After TurnStarted, emit model-visible turn context diffs for
-        // standalone lifecycle tasks (for example /shell, and review once it emits TurnStarted).
-        // `/compact` is an intentional exception because compaction requests should not include
-        // freshly reinjected context before the summary/replacement history is applied.
-        session
-            .emit_turn_started(&turn_context, TaskKind::Regular)
-            .await;
-    }
 
     let Some((turn_environment, environment_shell)) = turn_context
         .initial_environments
@@ -191,6 +178,7 @@ pub(crate) async fn execute_user_shell_command(
             &TurnItem::CommandExecution(CommandExecutionItem {
                 model_context: None,
                 sandbox_type: None,
+                executor_environment_id: None,
                 id: call_id.clone(),
                 plugin_id: None,
                 script_path: None,
@@ -209,31 +197,19 @@ pub(crate) async fn execute_user_shell_command(
         .await;
 
     let permission_profile = PermissionProfile::Disabled;
-    let exec_env = ExecRequest {
-        native_program: None,
-        command: exec_command.clone(),
-        cwd: cwd.clone().into(),
-        env: exec_env_map,
-        exec_server_env_config: None,
-        exec_server_shell_snapshot: None,
-        // `/shell` is the explicit full-access escape hatch, so it must not
-        // inherit a managed proxy from the surrounding session or turn.
-        network: None,
-        network_environment_id: None,
-        expiration: timeout_ms.unwrap_or(USER_SHELL_TIMEOUT_MS).into(),
-        capture_policy: ExecCapturePolicy::ShellTool,
-        sandbox: SandboxType::None,
-        windows_sandbox_policy_cwd: cwd.clone().into(),
-        windows_sandbox_workspace_roots: Vec::new(),
-        windows_sandbox_level: turn_context.windows_sandbox_level,
+    // `/shell` is the explicit full-access escape hatch, so it must not inherit a managed proxy.
+    let exec_env = ExecRequest::new(
+        exec_command,
+        cwd.clone(),
+        exec_env_map,
+        timeout_ms.unwrap_or(USER_SHELL_TIMEOUT_MS).into(),
+        ExecCapturePolicy::ShellTool,
+        SandboxType::None,
+        Vec::new(),
+        turn_context.windows_sandbox_level,
         permission_profile,
-        windows_sandbox_filesystem_overrides: None,
-        arg0: None,
-        exec_server_sandbox: None,
-        exec_server_enforce_managed_network: false,
-        exec_server_managed_network: None,
-        exec_server_network_proxy: None,
-    };
+        /*arg0*/ None,
+    );
 
     let stdout_stream = Some(StdoutStream {
         sub_id: turn_context.sub_id.clone(),
@@ -241,7 +217,7 @@ pub(crate) async fn execute_user_shell_command(
         tx_event: session.get_tx_event(),
     });
 
-    let exec_result = execute_exec_request(exec_env, stdout_stream, /*after_spawn*/ None)
+    let exec_result = execute_env(exec_env, stdout_stream)
         .or_cancel(&cancellation_token)
         .await;
 
@@ -270,6 +246,7 @@ pub(crate) async fn execute_user_shell_command(
                     TurnItem::CommandExecution(CommandExecutionItem {
                         model_context: None,
                         sandbox_type: None,
+                        executor_environment_id: None,
                         id: call_id,
                         plugin_id: None,
                         script_path: None,
@@ -294,6 +271,7 @@ pub(crate) async fn execute_user_shell_command(
                     TurnItem::CommandExecution(CommandExecutionItem {
                         model_context: None,
                         sandbox_type: Some(SandboxType::None),
+                        executor_environment_id: None,
                         id: call_id.clone(),
                         plugin_id: None,
                         script_path: None,
@@ -335,6 +313,7 @@ pub(crate) async fn execute_user_shell_command(
                     TurnItem::CommandExecution(CommandExecutionItem {
                         model_context: None,
                         sandbox_type: None,
+                        executor_environment_id: None,
                         id: call_id,
                         plugin_id: None,
                         script_path: None,
@@ -371,7 +350,6 @@ async fn send_user_shell_error(session: &Session, turn_context: &TurnContext, me
                 misalignment: None,
                 message: message.to_string(),
                 codex_error_info: None,
-                rejected_audio_file_ids: Vec::new(),
             }),
         )
         .await;

@@ -300,7 +300,7 @@ impl App {
         {
             return;
         }
-        let Some(channel) = self.thread_event_channels.get(&parent) else {
+        let Some(channel) = self.threads.thread_event_channels.get(&parent) else {
             return;
         };
         let mut entries = Vec::new();
@@ -309,20 +309,13 @@ impl App {
             let Some(session) = &store.session else {
                 return;
             };
-            let inspect_local_paths = server.thread_params_mode() == ThreadParamsMode::Embedded
-                && session
-                    .primary_environment_cwd
-                    .as_ref()
-                    .is_none_or(|environment| environment.is_server_local);
-            let cwd = if inspect_local_paths {
-                Some(PathUri::from_abs_path(&session.cwd))
-            } else {
-                session
-                    .primary_environment_cwd
-                    .as_ref()
-                    .filter(|environment| environment.is_server_local)
-                    .and_then(|environment| environment.path.to_inferred_path_uri())
-            };
+            let cwd = session
+                .default_environment_cwd
+                .as_ref()
+                .filter(|environment| environment.is_server_local)
+                .and_then(|environment| environment.path.to_inferred_path_uri());
+            let inspect_local_paths =
+                server.thread_params_mode() == ThreadParamsMode::Embedded && cwd.is_some();
             for event in store.buffer.iter().rev() {
                 if let ThreadBufferedEvent::Notification(event) = event
                     && let ServerNotification::ItemCompleted(item) = event.as_ref()
@@ -352,6 +345,8 @@ impl App {
             let file_preview_unavailable =
                 if session.windows_sandbox_host != WindowsSandboxHost::Local {
                     Some("Requires workspace on server host")
+                } else if server.supports_local_windows_file_tabs() {
+                    None
                 } else if server.app_server_platform_family() == Some("windows")
                     || (cfg!(windows) && !server.uses_remote_workspace())
                     || cwd.as_ref().and_then(PathUri::infer_path_convention)
@@ -368,6 +363,8 @@ impl App {
             .active_cell_transcript_hyperlink_lines(LINK_SCAN_WIDTH)
             .unwrap_or_default();
         let visible_links = self
+            .thread_views
+            .current()
             .transcript_cells
             .iter()
             // Skip tool output, which can require rendering and highlighting an entire patch.
@@ -378,7 +375,7 @@ impl App {
                     || cell.is::<crate::history_cell::UserHistoryCell>()
                     || cell.is::<crate::history_cell::ProposedPlanCell>()
                     || cell.is::<crate::history_cell::ProposedPlanStreamCell>()
-                    || cell.is::<crate::history_cell::DelegatedMessageCell>()
+                    || cell.is::<crate::history_cell::DeliveredPromptCell>()
             })
             .flat_map(|cell| cell.transcript_hyperlink_lines(LINK_SCAN_WIDTH))
             .flat_map(|line| line.hyperlinks)
@@ -397,7 +394,7 @@ impl App {
                 };
                 resolve(cwd.as_ref(), file)
             });
-        let pane = self.sidebars.entry(Some(parent)).or_default();
+        let pane = self.threads.sidebars.entry(Some(parent)).or_default();
         pane.file_preview_unavailable = file_preview_unavailable;
         if pane.files.as_ref().is_some_and(|files| files.cwd != cwd) {
             pane.clear_files();
@@ -440,6 +437,7 @@ impl App {
             return;
         }
         let Some(files) = self
+            .threads
             .sidebars
             .get_mut(&Some(parent))
             .and_then(|pane| pane.files.as_mut())
@@ -485,7 +483,7 @@ impl App {
                 item.item.payload,
                 ThreadItemPayload::FileChange { .. } | ThreadItemPayload::ImageGeneration(_)
             )
-            && let Some(pane) = self.sidebars.get_mut(&Some(thread))
+            && let Some(pane) = self.threads.sidebars.get_mut(&Some(thread))
             && let Some(files) = pane.files.as_ref()
         {
             let mut entries = Vec::new();

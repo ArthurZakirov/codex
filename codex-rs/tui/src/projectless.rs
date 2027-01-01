@@ -14,6 +14,7 @@ use codex_protocol::protocol::GranularApprovalConfig;
 
 #[derive(Default)]
 pub(crate) struct AppliedDefaults {
+    pub(crate) workspace_write: bool,
     pub(crate) prompt_windows_sandbox: bool,
     pub(crate) approval_policy: Option<AskForApproval>,
 }
@@ -76,9 +77,13 @@ pub(crate) fn apply_defaults(
         request_permissions: true,
         mcp_elicitations: true,
     });
+    // Fresh startup checks invocation choices and server requirements separately.
+    // Directory transitions still use the scoped config below.
     let mut applied = AppliedDefaults::default();
+    if defaults.approval_policy.is_none() {
+        applied.approval_policy = Some(granular);
+    }
     if overrides.approval_policy.is_none() && effective.get("approval_policy").is_none() {
-        applied.approval_policy = defaults.approval_policy.is_none().then_some(granular);
         let granular = defaults
             .approval_policy
             .as_ref()
@@ -97,6 +102,7 @@ pub(crate) fn apply_defaults(
     {
         return applied;
     }
+    applied.workspace_write = true;
     let snapshot = PermissionProfileSnapshot::active(
         config.permissions.permission_profile().clone(),
         ActivePermissionProfile::new(BUILT_IN_PERMISSION_PROFILE_WORKSPACE.to_string()),

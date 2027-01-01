@@ -11,7 +11,7 @@ use crate::app_server_session::AppServerSession;
 use crate::cwd_prompt;
 use crate::cwd_prompt::CwdPromptAction;
 use crate::cwd_prompt::CwdPromptOutcome;
-use crate::legacy_core::config::Config;
+use crate::local_settings::LocalSettings;
 use crate::tui::Tui;
 use codex_config::types::ResumeCwdMode;
 use codex_protocol::ThreadId;
@@ -30,6 +30,12 @@ pub(crate) struct ResumeCwdContext<'path> {
     pub(crate) remembered_current_cwd: &'path Path,
     pub(crate) allow_remember_current: bool,
     pub(crate) mode: Option<ResumeCwdMode>,
+}
+
+impl ResumeCwdContext<'_> {
+    pub(crate) fn needs_prompt(&self, history_cwd: Option<&Path>) -> bool {
+        self.mode.is_none() && history_cwd.is_some_and(|cwd| cwds_differ(self.current_cwd, cwd))
+    }
 }
 
 pub(crate) fn effective_resume_cwd_mode(
@@ -83,7 +89,7 @@ pub(crate) async fn read_session_cwd(
 
 pub(crate) async fn resolve_cwd_for_resume_or_fork(
     tui: &mut Tui,
-    config: &Config,
+    local_settings: &LocalSettings,
     history_cwd: Option<PathBuf>,
     action: CwdPromptAction,
     cwd_context: ResumeCwdContext<'_>,
@@ -101,16 +107,10 @@ pub(crate) async fn resolve_cwd_for_resume_or_fork(
         }
         return Ok(ResolveCwdOutcome::Continue(None));
     };
-    match cwd_context.mode {
-        Some(ResumeCwdMode::Session) => {
-            return Ok(ResolveCwdOutcome::Continue(Some(history_cwd)));
-        }
-        Some(ResumeCwdMode::Current) | None => {}
-    }
-    if cwds_differ(cwd_context.current_cwd, &history_cwd) {
+    if cwd_context.needs_prompt(Some(&history_cwd)) {
         let selection_outcome = cwd_prompt::run_cwd_selection_prompt(
             tui,
-            config,
+            local_settings,
             action,
             cwd_context.current_cwd,
             &history_cwd,
@@ -161,7 +161,7 @@ mod tests {
         ] {
             let outcome = resolve_cwd_for_resume_or_fork(
                 &mut tui,
-                &config,
+                &crate::test_support::client_settings(&config),
                 Some(session_cwd.clone()),
                 CwdPromptAction::Fork,
                 ResumeCwdContext {
@@ -190,7 +190,7 @@ mod tests {
 
         let outcome = resolve_cwd_for_resume_or_fork(
             &mut tui,
-            &config,
+            &crate::test_support::client_settings(&config),
             Some(current_cwd.clone()),
             CwdPromptAction::Resume,
             ResumeCwdContext {
@@ -218,7 +218,7 @@ mod tests {
 
         let error = resolve_cwd_for_resume_or_fork(
             &mut tui,
-            &config,
+            &crate::test_support::client_settings(&config),
             /*history_cwd*/ None,
             CwdPromptAction::Resume,
             ResumeCwdContext {

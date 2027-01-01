@@ -1,10 +1,12 @@
 //! Older pages must preserve newer events and identify repeated hidden prompts precisely.
 
+use super::page_view::hidden_transcript_indices;
 use super::*;
 use crate::app::test_support::make_test_app;
 use crate::history_cell::ComputerActivityCell;
 use crate::history_cell::FinalMessageSeparator;
 use crate::history_cell::ForkedThreadHistoryCell;
+use crate::history_cell::UserHistoryCell;
 use codex_app_server_protocol::ThreadItem;
 use codex_app_server_protocol::TurnItemsView;
 use codex_app_server_protocol::UserInput;
@@ -13,6 +15,7 @@ use pretty_assertions::assert_eq;
 fn turn(id: &str, status: TurnStatus, item_ids: &[&str]) -> Turn {
     Turn {
         id: id.to_string(),
+        client_turn_id: None,
         root_turn_id: None,
         items: item_ids
             .iter()
@@ -61,6 +64,56 @@ fn user_cell(message: &str) -> Arc<dyn HistoryCell> {
         local_image_paths: Vec::new(),
         remote_image_urls: Vec::new(),
     })
+}
+
+#[tokio::test]
+async fn owned_paged_yank_only_copies_for_the_focused_thread() -> Result<()> {
+    use crate::clipboard_copy::worker::PasteSource;
+    use crate::history_cell::PlainHistoryCell;
+    use crossterm::event::KeyCode;
+    use ratatui::buffer::Buffer;
+    use ratatui::layout::Rect;
+
+    let mut app = make_test_app().await;
+    let mut server = Box::pin(crate::start_embedded_app_server_for_picker(&app.config)).await?;
+    let mut tui = crate::tui::test_support::make_test_tui()?;
+    let current = ThreadId::new();
+    app.bind_thread_view(Some(current));
+    let other = app.thread_view_key(ThreadId::new());
+    let widget = ChatWidget::new_with_app_event(app.chatwidget_init_for_forked_or_resumed_thread(
+        &mut tui,
+        app.config.clone(),
+        /*initial_user_message*/ None,
+    ));
+    app.insert_attached_widget(other, widget, app.task_root);
+    for (id, expected) in [(other.thread_id, ""), (current, "old\nnew")] {
+        let (target, overlay) = app.history_page_target(id).unwrap();
+        target.transcript_cells = vec![Arc::new(PlainHistoryCell::new(vec!["new".into()]))];
+        let area = Rect::new(
+            /*x*/ 0, /*y*/ 0, /*width*/ 60, /*height*/ 8,
+        );
+        let cells = &target.transcript_cells;
+        let view = &mut target.transcript_view;
+        view.history = TranscriptHistoryState::Partial;
+        view.render(area, &mut Buffer::empty(area), cells);
+        assert!(view.begin_select_mode(cells));
+        for key in ['y', 'g'] {
+            view.handle_key(KeyCode::Char(key).into(), cells);
+        }
+        assert_eq!(view.history, TranscriptHistoryState::LoadingBeginning);
+        target.insert_older_page(
+            overlay,
+            vec![Arc::new(PlainHistoryCell::new(vec!["old".into()]))],
+            Vec::new(),
+            /*split_insertion*/ None,
+            &[],
+            /*has_older*/ false,
+        );
+        app.finish_owned_history_page(&mut tui, &mut server, id);
+        assert_eq!(tui.clipboard.copied_text(PasteSource::Clipboard), expected);
+    }
+    server.shutdown().await?;
+    Ok(())
 }
 
 #[tokio::test]
@@ -117,6 +170,8 @@ fn repeated_prompt_matching_removes_only_the_hidden_occurrence() {
 #[tokio::test]
 async fn resume_places_interruption_before_searches_split_across_pages() {
     let (mut app, mut events, _) = crate::app::tests::make_test_app_with_channels().await;
+    let thread_id = ThreadId::new();
+    app.bind_thread_view(Some(thread_id));
     let mut canceled = turn("canceled", TurnStatus::Interrupted, &[]);
     canceled.items_view = TurnItemsView::NotLoaded;
     let search = |query: &str| {
@@ -149,10 +204,11 @@ async fn resume_places_interruption_before_searches_split_across_pages() {
         page,
         &[canceled, audit],
         &HashSet::new(),
-        ThreadId::new(),
+        thread_id,
         &cwd,
         RawReasoningVisibility::Hidden,
         /*relocate_split_images*/ false,
+        /*preloaded*/ false,
     );
     cells.splice(0..0, older);
     let rows = cells
@@ -174,6 +230,8 @@ async fn resume_places_interruption_before_searches_split_across_pages() {
 #[tokio::test]
 async fn generated_image_from_an_older_page_follows_its_answer() {
     let (mut app, _, _) = crate::app::tests::make_test_app_with_channels().await;
+    let thread_id = ThreadId::new();
+    app.bind_thread_view(Some(thread_id));
     app.local_settings.transcript_mode = crate::transcript_mode::TranscriptMode::Owned;
     for status in [TurnStatus::Completed, TurnStatus::Interrupted] {
         let completed = status == TurnStatus::Completed;
@@ -190,10 +248,11 @@ async fn generated_image_from_an_older_page_follows_its_answer() {
             vec![(turn.id.clone(), answer)],
             std::slice::from_ref(&turn),
             &HashSet::new(),
-            ThreadId::new(),
+            thread_id,
             &cwd,
             RawReasoningVisibility::Hidden,
             /*relocate_split_images*/ false,
+            /*preloaded*/ false,
         );
 
         let path = app.config.cwd.as_path().join("drawing.png");
@@ -216,10 +275,11 @@ async fn generated_image_from_an_older_page_follows_its_answer() {
             items,
             &turns,
             &HashSet::new(),
-            ThreadId::new(),
+            thread_id,
             &cwd,
             RawReasoningVisibility::Hidden,
             /*relocate_split_images*/ true,
+            /*preloaded*/ false,
         );
         assert_eq!(
             older
@@ -271,6 +331,7 @@ async fn hidden_last_item_keeps_turn_groups_and_completion_boundaries() {
         let mut app = make_test_app().await;
         let cwd = app.config.cwd.clone();
         let thread_id = ThreadId::new();
+        app.bind_thread_view(Some(thread_id));
         let expected_completions = usize::from(status == TurnStatus::Completed);
         let mut first = turn("first", status, &[]);
         first.items = vec![
@@ -311,6 +372,7 @@ async fn hidden_last_item_keeps_turn_groups_and_completion_boundaries() {
             &cwd,
             RawReasoningVisibility::Hidden,
             /*relocate_split_images*/ false,
+            /*preloaded*/ false,
         );
         let groups = cells
             .iter()
@@ -342,6 +404,7 @@ async fn hidden_last_item_keeps_turn_groups_and_completion_boundaries() {
             &cwd,
             RawReasoningVisibility::Hidden,
             /*relocate_split_images*/ false,
+            /*preloaded*/ false,
         );
         assert_eq!(
             repeated
@@ -356,6 +419,8 @@ async fn hidden_last_item_keeps_turn_groups_and_completion_boundaries() {
 #[tokio::test]
 async fn browsing_waits_for_a_prompt_outside_the_initial_history_window() -> Result<()> {
     let mut app = make_test_app().await;
+    let thread_id = ThreadId::new();
+    app.bind_thread_view(Some(thread_id));
     let mut tui = crate::tui::test_support::make_test_tui()?;
     tui.set_owned_screen(/*owned*/ true)?;
     app.scrollback_has_older_history = true;
@@ -425,7 +490,7 @@ async fn browsing_waits_for_a_prompt_outside_the_initial_history_window() -> Res
         &mut tui,
         &turns,
         &hidden_review_item_ids(&turns),
-        ThreadId::new(),
+        thread_id,
         &app.config.cwd.clone(),
         RawReasoningVisibility::Hidden,
     );

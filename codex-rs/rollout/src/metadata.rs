@@ -86,7 +86,7 @@ pub fn builder_from_items(
         | RolloutItem::RetainedContext(_)
         | RolloutItem::DynamicToolsUpdated { .. }
         | RolloutItem::SecurityRiskScore(_)
-        | RolloutItem::EventMsg(_) => None,
+        | RolloutItem::EventMsg { .. } => None,
     }) && let Some(builder) = builder_from_session_meta(session_meta, rollout_path)
     {
         return Some(builder);
@@ -148,7 +148,7 @@ pub async fn extract_metadata_from_rollout(
     default_provider: &str,
 ) -> anyhow::Result<ExtractionOutcome> {
     let (items, _thread_id, parse_errors) =
-        RolloutRecorder::load_rollout_items(rollout_path).await?;
+        RolloutRecorder::load_stored_items(rollout_path).await?;
     if items.is_empty() {
         return Err(anyhow::anyhow!(
             "empty session file: {}",
@@ -184,7 +184,7 @@ pub async fn extract_metadata_from_rollout(
             | RolloutItem::RetainedContext(_)
             | RolloutItem::DynamicToolsUpdated { .. }
             | RolloutItem::SecurityRiskScore(_)
-            | RolloutItem::EventMsg(_) => None,
+            | RolloutItem::EventMsg { .. } => None,
         }),
         parse_errors,
     })

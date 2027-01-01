@@ -1,5 +1,5 @@
 //! Compose the owned transcript above the composer and route their selection gestures.
-//! A docked side conversation paints the captured neighbor before the centered dialog.
+//! A docked side conversation paints its neighbor before the centered dialog.
 //! Painting records the screen regions used by selection and pointer input.
 //! Input that depends on those regions refreshes the layout before using them.
 //! Reserve a cleared row below activity and previews, immediately above the composer.
@@ -7,15 +7,21 @@
 //! geometry unchanged. Turn tips remain outside transcript history; their painted rows are selectable.
 //! Plain Enter returns an empty composer to latest after transcript interactions and prompt editing.
 
+use super::cloud_open::preview_reader;
 use super::side_focus::SidebarTarget;
+#[path = "dots/panel.rs"]
+mod dot_panel;
 use super::sidebar::PaneFocus;
 use super::sidebar_document::DocumentRenderOptions;
+use super::thread_views::ThreadView;
 use super::turn_tips::TipSurface;
 use super::*;
+use crate::app_server_session::fs::AppServerFileSystem;
 use crate::bottom_pane::CommandPopupPlacement;
 use crate::bottom_pane::ComposerRenderOptions;
 use crate::custom_terminal::Frame;
 use crate::empty_state_animation::ComposerState;
+use crate::footer_hint::HintFocus;
 #[cfg(test)]
 use crate::history_cell::HistoryRenderMode;
 use crate::keymap::KeymapContext;
@@ -39,8 +45,10 @@ use ratatui::widgets::Widget;
 #[derive(Default)]
 pub(super) struct ConversationFrame {
     inset: Option<Rect>,
+    pub(super) command_center: Option<Rect>,
     pub(super) sidebar: Option<sidebar::SidebarLayout>,
     pub(super) chat_strip: Option<Rect>,
+    pub(super) restore_header: Option<Rect>,
     pub(super) sidebar_input: Option<sidebar::SidebarInputState>,
     pub(super) sidebar_targets: Vec<(SidebarTarget, Rect)>,
     pub(super) close_buttons: [Rect; 2],
@@ -51,7 +59,11 @@ pub(super) struct ConversationFrame {
 
 impl ConversationFrame {
     pub(super) fn has_caller_inset(&self) -> bool {
-        self.inset.is_some() && self.sidebar.is_none() && self.chat_strip.is_none()
+        self.inset.is_some()
+            && self.command_center.is_none()
+            && self.sidebar.is_none()
+            && self.chat_strip.is_none()
+            && self.restore_header.is_none()
     }
 
     pub(super) fn side_pane(&self) -> Option<&side_pane::SidePaneLayout> {
@@ -85,6 +97,7 @@ impl ConversationFrame {
 }
 
 pub(super) struct PreparedConversation {
+    hint_focus: HintFocus,
     floating_shortcuts: bool,
     area: Rect,
     transcript_width: u16,
@@ -103,6 +116,8 @@ pub(super) struct PaintedConversation {
     image_range: std::ops::Range<usize>,
     bottom_area: Rect,
     shown_tip: Option<TipSurface>,
+    welcome: Option<(model_welcome::Offer, Rect)>,
+    welcome_tick: Option<Duration>,
     needs_redraw: bool,
     /// Delays requested by copy feedback, the empty-state animation, and the transcript.
     delayed_frames: [Option<Duration>; 3],
@@ -134,6 +149,8 @@ impl PreparedConversation {
         {
             frame.set_cursor_style(bottom.cursor_style(bottom_area));
             frame.set_cursor_position(position);
+        } else {
+            chat_widget.park_approval_cursor(frame, bottom_area);
         }
         if chat_widget.no_modal_or_popup_active() {
             frame.image_placements.extend(view.image_placements());
@@ -144,11 +161,65 @@ impl PreparedConversation {
     }
 }
 
+impl ThreadView {
+    pub(super) fn can_scroll_without_refresh(&self) -> bool {
+        self.transcript_view.can_scroll_without_refresh(
+            &self.transcript_cells,
+            self.chat_widget.active_cell_transcript_key(),
+        )
+    }
+
+    pub(super) fn resize_owned_conversation(&mut self, width: u16) {
+        if let Some((previous, reflowed)) = self.chat_widget.resize_owned_conversation(width) {
+            self.transcript_view
+                .rebind_observed_live_revision(previous, reflowed);
+        }
+    }
+
+    pub(super) fn sync_owned_transcript(
+        &mut self,
+        width: u16,
+        settings: &crate::local_settings::LocalSettings,
+        keymap: &RuntimeKeymap,
+    ) -> bool {
+        let chat_widget = &self.chat_widget;
+        let transcript_width = chat_widget.history_wrap_width(width);
+        let view = &mut self.transcript_view;
+        view.mouse_scroll_speed = settings.tui.mouse_scroll_speed.unwrap_or(1.0);
+        view.copy_on_select = settings.copy_on_select();
+        view.copy_on_select_clear_selection = settings.tui.copy_on_select_clear_selection;
+        view.set_keymap_bindings(keymap);
+        view.set_presentation(view.is_detailed(), chat_widget.history_render_mode());
+        let active = chat_widget.active_activity_cell();
+        let summary = view.sync_live_tool_summary(
+            &self.transcript_cells,
+            settings.tui.collapse_turn_details,
+            active,
+        );
+        let active_key = chat_widget.active_cell_transcript_key();
+        let detailed = view.is_detailed();
+        let search_changed = view.sync_search_live_tail(transcript_width, active_key, |width| {
+            chat_widget.active_cell_transcript_hyperlink_lines(width)
+        });
+        let changed = if detailed {
+            view.sync_live_tail(transcript_width, active_key, |width| {
+                chat_widget.active_cell_transcript_hyperlink_lines(width)
+            })
+        } else {
+            view.sync_tool_tail(transcript_width, active_key, summary, active, |width| {
+                chat_widget.active_auxiliary_lines(width)
+            })
+        };
+        changed || search_changed
+    }
+}
+
 impl App {
     pub(super) fn replay_last_voice_reply(&mut self) {
         #[cfg(target_os = "macos")]
         {
-            let reply = self.transcript_cells.iter().rev().find_map(|cell| {
+            let thread_view = self.thread_views.current_mut();
+            let reply = thread_view.transcript_cells.iter().rev().find_map(|cell| {
                 let message = cell
                     .as_any()
                     .downcast_ref::<crate::history_cell::AgentMarkdownCell>()?;
@@ -160,7 +231,7 @@ impl App {
                     .add_info_message("No assistant reply to replay.".into(), None);
                 return;
             };
-            if let Err(error) = self.chat_widget.replay_verbatim_speech(reply) {
+            if let Err(error) = thread_view.chat_widget.replay_verbatim_speech(reply) {
                 self.chat_widget
                     .add_error_message(format!("Unable to replay the last reply: {error}"));
             }
@@ -170,16 +241,60 @@ impl App {
             .add_error_message("Voice replay is available on macOS.".into());
     }
 
+    /// Only interpret transcript paths on the host serving this conversation.
+    fn local_transcript_files(&self, source: ThreadId) -> Option<AppServerFileSystem> {
+        // A queued switch can still paint cells belonging to the outgoing thread.
+        if self.app_server_target.uses_remote_workspace() || self.pending_thread_switch_resets != 0
+        {
+            return None;
+        }
+        let owner = self.thread_view_key(source).backend_id;
+        if owner != self.selected_backend_id() {
+            return None;
+        }
+        let request_handle = self.backend_registry.request_handle(owner)?;
+        Some(AppServerFileSystem { request_handle })
+    }
+
+    /// A missed settings update can change the executor or cwd. Wait for
+    /// refreshed thread metadata before publishing any more terminal URLs.
+    pub(super) fn terminal_file_link_workspace(
+        &self,
+        source: ThreadId,
+    ) -> Option<codex_utils_path_uri::PathUri> {
+        // Startup checks the kernel as well as WSL environment markers.
+        if self.right_click_paste_environment.wsl || self.reconnect.offline {
+            return None;
+        }
+        let channel = self.threads.thread_event_channels.get(&source)?;
+        let widget = &self.view_for_thread(source)?.chat_widget;
+        widget
+            .server_local_workspace()
+            .filter(|cwd| cwd == widget.session_cwd())
+            .filter(|cwd| {
+                !channel.history_may_be_incomplete
+                    || channel.local_workspace_after_gap.as_ref() == Some(cwd)
+            })
+    }
+
     /// Copy draft selections before key shortcuts, or after mouse layout has been refreshed.
-    pub(super) fn handle_composer_copy_event(
+    pub(super) fn copy_composer_selection(&mut self, tui: &mut tui::Tui, event: &TuiEvent) -> bool {
+        self.handle_composer_copy_event(tui, event, |tui, text| {
+            tui.copy_transcript_selection(text, crate::clipboard_copy::CopyFormat::PlainText)
+        })
+    }
+
+    fn handle_composer_copy_event(
         &mut self,
         tui: &mut tui::Tui,
         event: &TuiEvent,
         copy: impl FnOnce(&mut tui::Tui, &str) -> Result<crate::clipboard_copy::CopyStatus, String>,
     ) -> bool {
-        if tui.is_owned_screen()
+        let can_copy = tui.is_owned_screen()
             && self.overlay.is_none()
-            && !self.transcript_view.has_active_interaction()
+            && !self.transcript_view.has_active_interaction();
+        let can_copy = can_copy || self.dot_composer_focused();
+        if can_copy
             && let Some((char_count, result)) = self
                 .chat_widget
                 .copy_composer_selection(event, |text| copy(tui, text))
@@ -199,9 +314,8 @@ impl App {
         event: crossterm::event::MouseEvent,
     ) -> bool {
         let selection_copy = crate::tui::SelectionCopy::on_select(
-            self.local_settings
-                .copy_on_select(&codex_terminal_detection::terminal_info()),
-            self.right_click_paste_environment.primary,
+            self.local_settings.copy_on_select(),
+            tui.primary_selection_available(),
             // Editable selections remain visible so the next input can replace them.
             /*clear_selection*/
             false,
@@ -230,70 +344,71 @@ impl App {
     }
 
     pub(super) fn sync_owned_transcript(&mut self, width: u16) -> bool {
-        let chat_widget = &self.chat_widget;
-        let transcript_width = chat_widget.history_wrap_width(width);
-        let view = &mut self.transcript_view;
-        view.mouse_scroll_speed = self.local_settings.tui.mouse_scroll_speed.unwrap_or(1.0);
-        view.primary_selection = self.right_click_paste_environment.primary;
-        view.copy_on_select = self
-            .local_settings
-            .copy_on_select(&codex_terminal_detection::terminal_info());
-        view.copy_on_select_clear_selection =
-            self.local_settings.tui.copy_on_select_clear_selection;
-        view.set_keymap_bindings(&self.keymap);
-        view.set_presentation(view.is_detailed(), chat_widget.history_render_mode());
-        let active = chat_widget.active_activity_cell();
-        let (live_summary, expanded) = view.sync_live_tool_summary(
-            &self.transcript_cells,
-            self.local_settings.tui.collapse_turn_details,
-            active,
-        );
-        let active_key = chat_widget.active_cell_transcript_key();
-        let detailed = view.is_detailed();
-        let search_changed = view.sync_search_live_tail(transcript_width, active_key, |width| {
-            chat_widget.active_cell_transcript_hyperlink_lines(width)
-        });
-        let changed = if detailed {
-            view.sync_live_tail(transcript_width, active_key, |width| {
-                chat_widget.active_cell_transcript_hyperlink_lines(width)
-            })
-        } else if let Some(row) = live_summary {
-            view.sync_live_layout(transcript_width, active_key, |width| {
-                Some(row.layout(width, expanded, chat_widget.active_auxiliary_lines(width)))
-            })
-        } else {
-            view.sync_live_activity_tail(transcript_width, active_key, expanded, |width| {
-                chat_widget.active_cell_owned_transcript_lines(width, expanded)
-            })
-        };
-        changed || search_changed
+        self.thread_views.current_mut().sync_owned_transcript(
+            width,
+            &self.local_settings,
+            &self.keymap,
+        )
     }
 
-    pub(super) fn render_owned_transcript(
+    pub(crate) fn render_owned_transcript(
         &mut self,
         tui: &mut tui::Tui,
         screen_size: Size,
     ) -> Result<Rect> {
+        self.render_owned_frame(tui, screen_size, /*preserve_pet*/ true)
+    }
+
+    pub(super) fn render_owned_frame(
+        &mut self,
+        tui: &mut tui::Tui,
+        screen_size: Size,
+        preserve_pet: bool,
+    ) -> Result<Rect> {
         self.transcript_view.image_protocol = self.prepare_frame_images(tui);
+        if self.chat_widget.dot_room.is_some() {
+            // Dot pixels come from the TUI even with a remote executor.
+            self.transcript_view.image_protocol = self.preview_image_protocol(tui);
+        }
         let frames = tui.frame_requester();
-        if self.conversation_frame.sidebar.is_some() || self.conversation_frame.chat_strip.is_some()
+        if self.conversation_frame.command_center.is_some()
+            || self.conversation_frame.sidebar.is_some()
+            || self.conversation_frame.chat_strip.is_some()
+            || self.conversation_frame.restore_header.is_some()
         {
             // Recompute our own inset on every frame, including the first narrow frame.
             self.conversation_frame = ConversationFrame::default();
         }
         let caller_inset = self.conversation_frame.inset;
         let parent = self.sidebar_parent();
-        if !self.conversation_focus_available(tui)
-            && let Some(pane) = self.sidebars.get_mut(&parent)
-        {
+        let conversation_available = self.conversation_focus_available(tui);
+        if !conversation_available && let Some(pane) = self.threads.sidebars.get_mut(&parent) {
             pane.close = None;
         }
-        if let Some(pane) = self.sidebars.get_mut(&self.sidebar_parent())
+        if let Some(pane) = self.threads.sidebars.get_mut(&self.sidebar_parent())
             && pane.visible_content().is_some()
         {
-            pane.sync_agent_rows(&self.agent_navigation);
+            pane.sync_agent_rows(
+                self.threads
+                    .agents
+                    .get(self.thread_views.current().task_root),
+            );
         }
-        let layout = sidebar::paint_layout(self, tui, screen_size.into());
+        let viewport: Rect = screen_size.into();
+        let workspace = &mut self.agents_overview.workspace;
+        let fraction = workspace.motion.advance(
+            workspace.is_open(),
+            (self.local_settings.tui.animations && viewport.width >= 86).then(|| frames.clone()),
+        );
+        workspace.fraction = Some(fraction);
+        let (center, available) = if caller_inset.is_none() && fraction > 0.0 {
+            self.workspace_areas(viewport)
+        } else {
+            (None, Some(viewport))
+        };
+        self.conversation_frame.command_center = center;
+        let content = available.unwrap_or_default();
+        let layout = available.and_then(|area| sidebar::paint_layout(self, tui, area));
         let displayed = self.current_displayed_thread_id();
         let chat = match displayed.and_then(|id| self.side_pair_key(id)) {
             Some(child) if Some(child) == displayed => TabState::Active,
@@ -308,30 +423,53 @@ impl App {
                 ((!main.is_empty()).then_some(*main), None)
             }
             None if chat == TabState::Active
+                && !self.agents_overview_present()
                 && caller_inset.is_none()
                 && self.side_retention_enabled(tui) =>
             {
-                let [strip, body] = side_pane::tab_and_body(screen_size.into());
+                let [strip, body] = side_pane::tab_and_body(content);
                 (Some(body), Some(strip))
             }
             None => (None, None),
         };
-        let mut prepared =
-            self.prepare_conversation(screen_size.into(), caller_inset.or(live), &frames);
+        let restore_header = (layout.is_none()
+            && strip.is_none()
+            && caller_inset.is_none()
+            && content.width >= 4
+            && content.height >= 2
+            && self.conversation_focus_available(tui)
+            && !self.reconnect.offline
+            && self.chat_widget.sidebar_chooser_available()
+            && self.sidebar().is_some_and(|pane| {
+                pane.hidden_content().is_some()
+                    || (self.zoomed_thread.is_none()
+                        && content.width < side_pane::MIN_SPLIT_WIDTH
+                        && pane.visible_content().is_some())
+            }))
+        .then(|| side_pane::tab_and_body(content));
+        let mut prepared = self.prepare_conversation(
+            viewport,
+            caller_inset
+                .or(live)
+                .or(restore_header.map(|areas| areas[1]))
+                .or(center.map(|_| content)),
+            &frames,
+        );
         self.conversation_frame.sidebar = layout;
         self.conversation_frame.chat_strip = strip;
+        self.conversation_frame.restore_header = restore_header.map(|areas| areas[0]);
         self.conversation_frame.sidebar_input =
             self.sidebar().map(sidebar::SidebarPane::input_state);
         let divider = self.conversation_frame.divider_area();
-        if self.divider_drag.is_some_and(|drag| {
-            divider.is_none()
-                || !drag.matches(screen_size.into(), self)
-                || !self.conversation_focus_available(tui)
-        }) {
+        if self
+            .divider_drag
+            .is_some_and(|drag| !drag.valid(viewport, self, tui))
+        {
             self.divider_drag = None;
         }
-        let highlight_divider =
-            self.pane_resize.is_some() || tui.link_hover.shape == tui::PointerShape::Resize;
+        let highlight_divider = self.pane_resize.is_some() || tui.link_hover.sidebar_divider;
+        let highlight_center =
+            tui.link_hover.shape == tui::PointerShape::Resize && !tui.link_hover.sidebar_divider;
         let pointer = tui
             .link_hover
             .mouse
@@ -348,9 +486,51 @@ impl App {
         });
         let mut sidebar_targets = Vec::new();
         let sidebar_parent = self.sidebar_parent();
+        let center_focused = self.workspace_center_owns_input();
+        let panel = self
+            .conversation_frame
+            .panel_area()
+            .and_then(|_| self.panel_focus());
+        let blocked = self.pane_resize.is_some()
+            || self.key_chord_matcher.is_pending()
+            || self.sidebar().is_some_and(|pane| pane.close.is_some());
+        let conversation_available = conversation_available
+            && !blocked
+            && !center_focused
+            && !self.chat_widget.quick_dial_menu_open();
+        let mut contexts = None;
+        let mut focus_hint = |action, label| {
+            let context = KeymapContext::Global;
+            let id = crate::keymap::KeymapActionId { context, action };
+            let binding = self.keymap.primary_hint(context, action).filter(|key| {
+                !matches!(key, crate::key_hint::ShortcutHint::Chord { .. })
+                    || contexts
+                        .get_or_insert_with(|| self.key_chord_contexts(tui))
+                        .contains_action(id)
+            });
+            binding.map_or(HintFocus::Inactive, |key| HintFocus::Focusable(key, label))
+        };
+        let center_hints = if center_focused && !blocked {
+            HintFocus::Active
+        } else if center.is_some() && conversation_available {
+            focus_hint("open_agents", "focus Command Center")
+        } else {
+            HintFocus::Inactive
+        };
+        let hint_focus = match panel {
+            Some(PaneFocus::Sidebar) if conversation_available => HintFocus::Active,
+            Some(PaneFocus::Main) if conversation_available => {
+                focus_hint("focus_sidebar_content", "focus sidebar")
+            }
+            _ => HintFocus::Inactive,
+        };
+        if !conversation_available || hint_focus.is_active() {
+            prepared.hint_focus = HintFocus::Inactive;
+        }
         let sidebar_image_protocol = self.preview_image_protocol(tui);
         let sidebar_motion =
             MotionMode::from_animations_enabled(self.local_settings.tui.animations);
+        let hover_mouse = self.hover_pointer(tui, tui.link_hover.mouse);
         // An input refresh opens a fresh terminal buffer. Carry the outer owner's
         // completed cells through it when only the conversation is being redrawn.
         let backdrop = caller_inset.map(|_| {
@@ -364,7 +544,10 @@ impl App {
             hud.viewport = caller_inset;
         }
         prepared.floating_shortcuts = hud.is_some();
+        let virtual_pet =
+            preserve_pet && tui.terminal.virtual_image_base.is_some() && hud.is_none();
         let mut painted = PaintedConversation::default();
+        self.chat_widget.begin_steer_hint_draw();
         tui.draw_with_shortcut_hud(screen_size.height, hud, |frame| {
             if let Some(backdrop) = backdrop {
                 let viewport = frame.area();
@@ -383,30 +566,81 @@ impl App {
                 }
             }
             painted = self.paint_conversation(frame, &prepared);
-            let label_style = parent
+            let owner = parent
                 .and_then(|id| self.backend_registry.owner(id))
-                .or(self.app_server_backend_id)
-                .map(|owner| self.backend_registry.thread_label_style(owner))
-                .unwrap_or_default();
+                .unwrap_or_else(|| self.selected_backend_id());
+            let label_style = self.backend_registry.thread_label_style(owner);
             let link_pointer =
                 tui_link_position.filter(|_| self.chat_widget.no_modal_or_popup_active());
             self.transcript_view
                 .paint_document_links(frame.buffer, link_pointer);
+            if let Some(source) = displayed
+                && let Some(files) = self.local_transcript_files(source)
+            {
+                // Links use only the current thread's cached environment. Inline images
+                // still require a live workspace check before reading their contents.
+                if conversation_available
+                    && self.chat_widget.no_modal_or_popup_active()
+                    && !self.conversation_frame.panel_covers_transcript()
+                    && !self.transcript_view.has_active_interaction()
+                    && files.request_handle.platform_os() == Some(std::env::consts::OS)
+                    && let Some(cwd) = self.terminal_file_link_workspace(source)
+                    && let Some(host) = crate::terminal_capabilities::terminal_file_link_host()
+                {
+                    self.transcript_view
+                        .paint_terminal_file_links(frame.buffer, &cwd, host);
+                }
+                self.transcript_view
+                    .request_visible_images(&frames, async move {
+                        files.preview_workspace(source).await.is_ok()
+                    });
+            }
             match &self.conversation_frame.sidebar {
                 Some(sidebar::SidebarLayout::Chat(panes)) => {
                     let watch_only = self.docked_agent().is_some_and(|(_, id)| {
-                        id == panes.passive_thread && self.agent_navigation.is_parent_owned(id)
+                        id == panes.passive_thread && self.agents().is_parent_owned(id)
                     });
-                    if let Some(companion) = self.side_companions.get_mut(&panes.passive_thread) {
-                        companion.view.agent_links = self.transcript_view.agent_links;
-                        companion.view.image_protocol = self.transcript_view.image_protocol;
-                        panes.paint_companion(
-                            companion,
-                            frame,
-                            self.local_settings.tui.collapse_turn_details,
-                            &frames,
-                            watch_only,
+                    let local_files = self.local_transcript_files(panes.passive_thread);
+                    let key = self.thread_view_key(panes.passive_thread);
+                    let focused = &self.transcript_view;
+                    let preferences = (
+                        focused.bidi_layout,
+                        focused.agent_links,
+                        focused.image_protocol,
+                        focused.cell_size,
+                    );
+                    if let Some(peer) = self
+                        .thread_views
+                        .get_including_voice_mut(key, &mut self.background_voice)
+                    {
+                        let view = &mut peer.transcript_view;
+                        (
+                            view.bidi_layout,
+                            view.agent_links,
+                            view.image_protocol,
+                            view.cell_size,
+                        ) = preferences;
+                        crate::markdown_render::preferences::with_document_links(
+                            view.document_links,
+                            || {
+                                panes.paint_companion(
+                                    peer,
+                                    frame,
+                                    &self.local_settings,
+                                    &self.keymap,
+                                    watch_only,
+                                );
+                            },
                         );
+                        peer.transcript_view
+                            .paint_document_links(frame.buffer, link_pointer);
+                        if let Some(files) = local_files {
+                            let source = panes.passive_thread;
+                            peer.transcript_view
+                                .request_visible_images(&frames, async move {
+                                    files.preview_workspace(source).await.is_ok()
+                                });
+                        }
                     }
                 }
                 Some(sidebar::SidebarLayout::Panel { sidebar, focus, .. }) => {
@@ -419,25 +653,36 @@ impl App {
                     }
                     let resize_hint = self.pane_resize.map(|_| side_pane::RESIZE_HINT);
                     if let Some(doc) = self
+                        .threads
                         .sidebars
                         .get_mut(&sidebar_parent)
                         .and_then(|pane| pane.active_document())
                     {
-                        let [_, body] = side_pane::tab_and_body(*sidebar);
                         if let Some(cursor) = doc.paint(
-                            body,
+                            *sidebar,
                             frame,
                             DocumentRenderOptions {
                                 motion: sidebar_motion,
                                 frames: &frames,
                                 keymap: &self.keymap,
                                 resize_hint,
+                                hint_focus,
+                                resize_preview: self
+                                    .divider_drag
+                                    .is_some_and(super::side_pane::DividerDrag::is_live_preview),
                                 image_protocol: sidebar_image_protocol,
+                                cell_size: self.thread_views.current().transcript_view.cell_size,
                             },
-                        ) && focused
+                        ) && hint_focus.is_active()
                         {
                             frame.cursor_position = Some(cursor);
                         }
+                        sidebar_targets.extend(
+                            doc.path_actions
+                                .targets
+                                .iter()
+                                .map(|&(action, area)| (SidebarTarget::File(action), area)),
+                        );
                     } else if let Some(creation) =
                         self.sidebar().and_then(|pane| pane.creation.as_ref())
                     {
@@ -468,14 +713,16 @@ impl App {
                                 ]))
                             }
                             CreationState::Failed { message, .. } => {
-                                ratatui::text::Text::from(if resize_hint.is_some() {
-                                    message.clone()
-                                } else {
-                                    crate::sidebar_chooser::creation_failure_text(
-                                        message,
-                                        &self.keymap,
-                                    )
-                                })
+                                let mut text = ratatui::text::Text::from(message.clone());
+                                let hints = crate::sidebar_chooser::creation_failure_hints(
+                                    &self.keymap,
+                                    hint_focus,
+                                    body.width,
+                                );
+                                if hints.width() > 0 {
+                                    text.lines.push(hints);
+                                }
+                                text
                             }
                         };
                         ratatui::widgets::Paragraph::new(text)
@@ -495,16 +742,17 @@ impl App {
                             let row = crate::sidebar_chooser::body_row(*sidebar, sidebar.y);
                             crate::sidebar_chooser::resize_hint(hint, row.width)
                         } else {
-                            let (hints, actions) = crate::sidebar_chooser::footer(
+                            let hints = crate::sidebar_chooser::footer(
                                 &self.keymap,
                                 *sidebar,
                                 pane.choice,
                                 tabs,
                                 new_chat,
+                                hint_focus,
                                 full_path.is_some(),
                             );
                             sidebar_targets.extend(
-                                crate::sidebar_chooser::footer_targets(*sidebar, &hints, actions)
+                                crate::sidebar_chooser::footer_targets(*sidebar, &hints)
                                     .map(|(action, area)| (SidebarTarget::Footer(action), area)),
                             );
                             hints.line
@@ -617,9 +865,22 @@ impl App {
                     .map(|(target, area)| (SidebarTarget::Tab(target), area)),
                 );
             }
+            if let Some([header, _]) = restore_header {
+                ratatui::widgets::Clear.render(header, frame.buffer);
+                let area = Rect::new(header.right() - 4, header.y, 3, 1);
+                crate::sidebar_tab_strip::paint_toggle(
+                    "‹",
+                    area,
+                    pointer.is_some_and(|point| area.contains(point)),
+                    frame.buffer,
+                );
+                sidebar_targets.push((SidebarTarget::Restore, area));
+            }
             if let Some(point) = pointer {
                 for &(target, area) in &sidebar_targets {
-                    if matches!(target, SidebarTarget::Footer(_)) && area.contains(point) {
+                    if matches!(target, SidebarTarget::Footer(_) | SidebarTarget::File(_))
+                        && area.contains(point)
+                    {
                         frame.buffer.set_style(
                             area,
                             crate::style::hover_style(crate::style::quiet_workspace_style()),
@@ -629,7 +890,12 @@ impl App {
             }
             self.conversation_frame.sidebar_targets = std::mem::take(&mut sidebar_targets);
             if let Some(divider) = divider {
-                side_pane::paint_divider(frame, divider.x, self.divider_drag, highlight_divider);
+                side_pane::paint_divider(
+                    frame,
+                    divider.x,
+                    self.divider_drag.filter(|drag| !drag.is_center()),
+                    highlight_divider,
+                );
             }
             self.conversation_frame.close_buttons = Default::default();
             if let Some(close) = self.sidebar().and_then(|pane| pane.close.as_ref()) {
@@ -652,8 +918,38 @@ impl App {
                 frame.cursor_position = None;
                 self.conversation_frame.close_buttons = buttons;
             }
+            if let Some(area) = self.hover_target_area(hover_mouse, frame.buffer) {
+                super::link_hover::paint_hover_foreground(area, frame.buffer);
+            }
+            if let Some(center) = center {
+                self.paint_command_center(frame, center, available, &frames, center_hints);
+                if available.is_some() {
+                    side_pane::paint_divider(
+                        frame,
+                        center.right(),
+                        self.divider_drag.filter(|drag| drag.is_center()),
+                        highlight_center,
+                    );
+                }
+            }
             self.paint_centered_dialog(frame);
+            if virtual_pet
+                && let Some(pet) = self
+                    .chat_widget
+                    .ambient_pet_request(prepared.area, painted.bottom_area.bottom())
+            {
+                // The image pass replaces these cells. Keep the text pass (including
+                // clear-to-end-of-line) from erasing the currently visible frame.
+                for pos in pet.area().intersection(frame.area()).positions() {
+                    frame.buffer[pos].set_diff_option(ratatui::buffer::CellDiffOption::Skip);
+                }
+            }
         })?;
+        self.chat_widget.finish_steer_hint_draw();
+        // A shortcut HUD is painted after the conversation and can move over a stationary pointer.
+        if hover_mouse != self.hover_pointer(tui, tui.link_hover.mouse) {
+            frames.schedule_frame();
+        }
         self.finish_conversation(tui, painted)
     }
 
@@ -666,12 +962,10 @@ impl App {
         self.conversation_frame.inset = conversation_inset;
         self.conversation_frame.sidebar = None;
         self.conversation_frame.chat_strip = None;
+        self.conversation_frame.restore_header = None;
         let area = self.conversation_area(viewport);
-        if let Some((previous, reflowed)) = self.chat_widget.resize_owned_conversation(area.width) {
-            self.transcript_view
-                .rebind_observed_live_revision(previous, reflowed);
-        }
-        self.chat_widget.sync_warnings(&self.transcript_cells);
+        self.resize_owned_conversation(area.width);
+        self.sync_warnings();
         let motion = MotionMode::from_animations_enabled(
             self.local_settings.tui.animations && self.local_settings.tui.effects.shimmer,
         );
@@ -707,13 +1001,15 @@ impl App {
         {
             self.transcript_view.spoken_line = self.chat_widget.spoken_line_highlight();
         }
-        let view = &mut self.transcript_view;
-        view.sync_history_tail(&self.transcript_cells);
+        let thread_view = self.thread_views.current_mut();
+        let view = &mut thread_view.transcript_view;
+        view.sync_history_tail(&thread_view.transcript_cells);
         view.prepare_width(transcript_width);
-        if view.advance_search(&self.transcript_cells) {
+        if view.advance_search(&thread_view.transcript_cells) {
             frames.schedule_frame();
         }
         PreparedConversation {
+            hint_focus: HintFocus::Active,
             floating_shortcuts: false,
             area,
             transcript_width,
@@ -731,9 +1027,11 @@ impl App {
         frame: &mut Frame<'_>,
         prepared: &PreparedConversation,
     ) -> PaintedConversation {
+        if let Some(painted) = self.paint_dot_replies(frame, prepared) {
+            return painted;
+        }
         if self.docked_agent().is_some_and(|(_, id)| {
-            self.current_displayed_thread_id() == Some(id)
-                && self.agent_navigation.is_parent_owned(id)
+            self.current_displayed_thread_id() == Some(id) && self.agents().is_parent_owned(id)
         }) && self.chat_widget.no_modal_or_popup_active()
             && !self.chat_widget.is_read_only_view()
         {
@@ -765,8 +1063,33 @@ impl App {
         } else {
             self.prompt_navigation_footer(area.width.saturating_sub(/*rhs*/ 2))
         };
-        let chat_widget = &self.chat_widget;
-        let view = &mut self.transcript_view;
+        let agents_overview_present = self.agents_overview_present();
+        let unfocused = self.workspace_center_owns_input()
+            || matches!(
+                self.conversation_frame.sidebar,
+                Some(sidebar::SidebarLayout::Panel {
+                    focus: PaneFocus::Sidebar,
+                    ..
+                })
+            );
+        let mut offer = (!unfocused && prompt_footer.is_none())
+            .then(|| self.model_offer(composer, /*owned*/ true))
+            .flatten();
+        let intro = offer.take_if(|o| !o.resumed);
+        let resumed = offer.filter(|_| prepared.composer_hint.is_none());
+        let compact = resumed
+            .as_ref()
+            .map(|offer| HyperlinkLine::from(offer.compact_hint()));
+        let hint = prepared.composer_hint.as_ref().or(compact.as_ref());
+        let rows = &mut self.agents_overview.cloud_rows;
+        let waiting = self
+            .thread_views
+            .current_key()
+            .is_some_and(|key| rows.preparing(key));
+        let reader = preview_reader(rows, &self.thread_views, &self.config, &self.keymap.pager);
+        let thread_view = self.thread_views.current_mut();
+        let chat_widget = &thread_view.chat_widget;
+        let view = &mut thread_view.transcript_view;
         let active_key = chat_widget.active_cell_transcript_key();
         let footer_width = crate::bottom_pane::inset_footer_hint_area(area).width;
         // Measure the composer to find the space available for transcript rows.
@@ -774,13 +1097,6 @@ impl App {
         // which can change the footer hint and the composer's measured height.
         let footer = view.footer_with_navigation(footer_width, motion, latest_navigation);
         let max_composer_height = side_pane::composer_height_limit(area.height);
-        let unfocused = matches!(
-            self.conversation_frame.sidebar,
-            Some(sidebar::SidebarLayout::Panel {
-                focus: PaneFocus::Sidebar,
-                ..
-            })
-        );
         let options = |interacting| ComposerRenderOptions {
             unfocused,
             max_height: Some(max_composer_height),
@@ -799,9 +1115,6 @@ impl App {
             composer_gap: composer_gap.as_ref(),
             ..options(view.has_active_interaction())
         });
-        let agents_overview_present = chat_widget
-            .selected_index_for_present_view(AGENTS_OVERVIEW_VIEW_ID)
-            .is_some();
         let measure_bottom = |bottom: &dyn Renderable| {
             if agents_overview_present {
                 area.height
@@ -829,7 +1142,7 @@ impl App {
         let mut completion_tip_area = view.render_with_turn_tip_space(
             transcript_area,
             frame.buffer,
-            &self.transcript_cells,
+            &thread_view.transcript_cells,
             completion_tip,
         );
         if let Some(gap) = composer_gap.as_mut() {
@@ -837,7 +1150,7 @@ impl App {
                 // Keep the tip under the pointer when selection hints or copy feedback appear.
                 && prepared.turn_tip.is_none()
                 && chat_widget.no_modal_or_popup_active()
-                && view.composer_gap_has_content(transcript_width, prepared.composer_hint.as_ref(), now);
+                && view.composer_gap_has_content(transcript_width, hint, now);
         }
         // Refresh the hint using the rows just painted.
         let footer = prompt_footer
@@ -860,12 +1173,28 @@ impl App {
             completion_tip_area = view.render_with_turn_tip_space(
                 transcript_area,
                 frame.buffer,
-                &self.transcript_cells,
+                &thread_view.transcript_cells,
                 completion_tip,
             );
             needs_redraw = false;
         }
-        view.finish_collapse_layout(&self.transcript_cells);
+        view.finish_collapse_layout(&thread_view.transcript_cells);
+        let connecting = chat_widget.cloud_connection_pending();
+        let mut welcome = None;
+        let mut welcome_tick = None;
+        let settings = &self.local_settings.tui;
+        let art = settings.animations && settings.effects.welcome && settings.effects.starfield;
+        if let Some(mut first) = intro
+            && let Some((action, delay)) = first.render(
+                view.remaining_area(),
+                frame.buffer,
+                art,
+                &chat_widget.empty_state_animation.borrow(),
+            )
+        {
+            welcome = Some((first, action));
+            welcome_tick = delay;
+        }
         let blossom_tick = chat_widget
             .empty_state_animation
             .borrow_mut()
@@ -876,9 +1205,23 @@ impl App {
                     ..view.remaining_area()
                 },
                 frame.buffer,
-                composer,
+                composer.filter(|_| !connecting && welcome.is_none() && settings.effects.welcome),
                 MotionMode::from_animations_enabled(self.local_settings.tui.animations),
             );
+        if connecting && reader.is_none() && thread_view.transcript_cells.is_empty() && waiting {
+            use ratatui::layout::Constraint::Length;
+            let region = transcript_area.centered(Length(18), Length(3));
+            let mut label = ratatui::widgets::Paragraph::new("Loading…").centered();
+            if region.height == 3 && region.width >= 12 {
+                label = label.block(ratatui::widgets::Block::bordered());
+            }
+            ratatui::style::Stylize::dim(label).render(region, frame.buffer);
+        }
+        // Revocable history belongs only to this frame, never to scrollback or exports.
+        if let Some(reader) = reader {
+            reader.set_presentation(view.is_detailed(), chat_widget.history_render_mode());
+            reader.render_body(transcript_area, frame.buffer);
+        }
         bottom.render(bottom_area, frame.buffer);
         if let (Some(tip), Some(area)) = (completion_tip, completion_tip_area) {
             tip.render(area, frame.buffer);
@@ -899,12 +1242,12 @@ impl App {
             })
         }
         .filter(|_| chat_widget.no_modal_or_popup_active());
-        let feedback_tick = view.render_composer_gap(
-            follow_area,
-            prepared.composer_hint.as_ref(),
-            frame.buffer,
-            now,
-        );
+        let feedback_tick = view.render_composer_gap(follow_area, hint, frame.buffer, now);
+        if let Some(offer) = resumed
+            && let Some(area) = view.rendered_composer_hint()
+        {
+            welcome = Some(offer.compact(area));
+        }
         let first_image = frame.image_placements.len();
         prepared.paint_foreground(frame, chat_widget, view, &bottom, bottom_area);
         let animating =
@@ -913,6 +1256,8 @@ impl App {
         PaintedConversation {
             image_range: first_image..frame.image_placements.len(),
             bottom_area,
+            welcome,
+            welcome_tick,
             shown_tip: prepared
                 .turn_tip
                 .as_ref()
@@ -936,10 +1281,22 @@ impl App {
 
         let area = prepared.area;
         ratatui::widgets::Clear.render(area, frame.buffer);
-        let back = self.keymap.list.primary_hint(ListAction::Cancel);
+        let hint_focus = prepared.hint_focus;
+        let back = self
+            .keymap
+            .list
+            .primary_hint(ListAction::Cancel)
+            .filter(|_| hint_focus.is_active() && !self.transcript_view.has_active_interaction());
         let heading = back.map_or_else(
             || "Watch only".to_owned(),
-            |hint| format!("{} back to agents · Watch only", hint.display_label()),
+            |hint| {
+                let action = if self.has_sidebar_link_history() {
+                    "close"
+                } else {
+                    "back to agents"
+                };
+                format!("{} {action} · Watch only", hint.display_label())
+            },
         );
         Line::from(heading).dim().render(
             Rect {
@@ -953,34 +1310,27 @@ impl App {
             height: area.height.saturating_sub(1),
             ..area
         };
-        let view = &mut self.transcript_view;
-        let footer = self
-            .pane_resize
-            .is_none()
+        let thread_view = self.thread_views.current_mut();
+        let view = &mut thread_view.transcript_view;
+        let footer = hint_focus
+            .is_active()
             .then(|| view.footer_with_navigation(body.width, prepared.motion, "end latest"))
             .flatten();
-        let hints = crate::footer_hint::HintLine::new(
-            [
-                Some(crate::footer_hint::shortcut("↑/↓", "read")),
-                self.keymap
-                    .pager
-                    .find
-                    .first()
-                    .map(|key| crate::footer_hint::shortcut(&key.display_label(), "find")),
-                self.keymap
-                    .primary_hint(KeymapContext::Global, "select_transcript")
-                    .map(|hint| crate::footer_hint::shortcut(&hint.display_label(), "select")),
-            ]
-            .into_iter()
-            .flatten(),
-            body.width,
-        );
         let text = if self.pane_resize.is_some() {
             crate::sidebar_chooser::resize_hint(side_pane::RESIZE_HINT, body.width).into()
         } else if let Some(footer) = &footer {
             footer.text.clone()
+        } else if !hint_focus.is_active()
+            && let Some((query, _)) = view.search_footer(body.width)
+        {
+            query.into()
         } else {
-            hints.line.into()
+            let hints = sidebar_document::footer::reading_hints::<()>(
+                &self.keymap,
+                sidebar_document::footer::PagerHints::SingleKeys,
+                /*link*/ None,
+            );
+            hint_focus.render_row(hints, body.width).line.into()
         };
         let footer_height = body.height.saturating_sub(1).min(text.height() as u16);
         body.height -= footer_height;
@@ -1003,10 +1353,10 @@ impl App {
         view.render_with_turn_tip_space(
             body,
             frame.buffer,
-            &self.transcript_cells,
+            &thread_view.transcript_cells,
             /*tip*/ None,
         );
-        view.finish_collapse_layout(&self.transcript_cells);
+        view.finish_collapse_layout(&thread_view.transcript_cells);
         // Escape returns to the agent list, so the transcript's Escape hint would be misleading.
         let show_follow_control = std::mem::replace(&mut view.show_follow_control, false);
         let feedback_tick =
@@ -1018,12 +1368,13 @@ impl App {
         {
             frame.set_cursor_position((bottom_area.x + column, bottom_area.y));
         }
-        self.chat_widget
+        thread_view
+            .chat_widget
             .rendered_selection
             .borrow_mut()
             .areas
             .clear();
-        self.chat_widget.note_rendered_width(area.width);
+        thread_view.chat_widget.note_rendered_width(area.width);
         let first_image = frame.image_placements.len();
         frame.image_placements.extend(view.image_placements());
         let tick = (view.is_loading_history()
@@ -1063,12 +1414,16 @@ impl App {
                 );
             }
         }
+        self.present_model_welcome(painted.welcome);
         if let Some(surface) = painted.shown_tip {
-            self.turn_tips.acknowledge(surface);
+            self.threads.turn_tips.acknowledge(surface);
         }
         let frames = tui.frame_requester();
         if painted.needs_redraw {
             frames.schedule_frame();
+        }
+        if let Some(delay) = painted.welcome_tick.filter(|_| tui.is_terminal_focused()) {
+            frames.schedule_frame_in(delay);
         }
         for delay in painted.delayed_frames.into_iter().flatten() {
             frames.schedule_frame_in(delay);
@@ -1079,7 +1434,7 @@ impl App {
 
     pub(super) fn paint_centered_dialog(&mut self, frame: &mut Frame<'_>) {
         self.conversation_frame.behind_dialog = None;
-        let Some(dialog) = self.chat_widget.centered_dialog() else {
+        let Some(dialog) = self.thread_views.current().chat_widget.centered_dialog() else {
             return;
         };
         let area = frame.area();
@@ -1108,9 +1463,14 @@ impl App {
     }
 
     pub(super) fn conversation_area(&self, viewport: Rect) -> Rect {
-        self.conversation_frame
+        let mut area = self
+            .conversation_frame
             .inset
-            .map_or(viewport, |area| area.intersection(viewport))
+            .map_or(viewport, |area| area.intersection(viewport));
+        if !self.agents_overview_present() {
+            area.width = self.local_settings.conversation_width(area.width);
+        }
+        area
     }
 
     pub(super) fn refresh_owned_transcript(&mut self, tui: &mut tui::Tui) -> Result<()> {
@@ -1158,19 +1518,20 @@ impl App {
         }
         if !tui.is_owned_screen()
             || matches!(event, TuiEvent::FocusLost | TuiEvent::Resume)
-            || self.overlay.is_some()
+            || self.overlay_owns_input()
         {
             self.chat_widget.end_composer_drag();
         }
         if !tui.is_owned_screen() || self.overlay.is_some() {
             return Ok(false);
         }
-        if matches!(event, TuiEvent::FocusLost) {
-            self.chat_widget
+        if matches!(event, TuiEvent::FocusLost)
+            && self
+                .chat_widget
                 .empty_state_animation
                 .borrow_mut()
-                .cancel_replay();
-            // Show the static, faded decoration immediately when the terminal loses focus.
+                .cancel_replay()
+        {
             tui.frame_requester().schedule_frame();
         }
         if self.transcript_view.history == TranscriptHistoryState::Idle {
@@ -1181,7 +1542,7 @@ impl App {
             };
         }
         if matches!(event, TuiEvent::Draw) {
-            if self.transcript_view.tick_selection(&self.transcript_cells) {
+            if self.tick_transcript_selection() {
                 tui.frame_requester()
                     .schedule_frame_in(crate::tui::TARGET_FRAME_INTERVAL);
             }
@@ -1195,18 +1556,16 @@ impl App {
                     .conversation_frame
                     .side_pane()
                     .filter(|panes| panes.passive.contains((mouse.column, mouse.row).into()));
-                if let Some(pane) =
-                    passive.and_then(|panes| self.side_companions.get(&panes.passive_thread))
-                {
-                    pane.can_scroll_without_refresh()
+                if let Some(pane) = passive {
+                    self.view_for_thread(pane.passive_thread)
+                        .is_some_and(ThreadView::can_scroll_without_refresh)
                 } else {
-                    self.transcript_view.can_scroll_without_refresh(
-                        &self.transcript_cells,
-                        self.chat_widget.active_cell_transcript_key(),
-                    )
+                    self.can_scroll_without_refresh()
                 }
             };
-            if mouse.kind != MouseEventKind::Moved && !wheel_ready {
+            let view = &self.transcript_view;
+            let painted_press = view.press_uses_painted_rows(*mouse, /*focusing*/ false);
+            if mouse.kind != MouseEventKind::Moved && !wheel_ready && !painted_press {
                 self.refresh_owned_transcript(tui)?;
             }
             if self
@@ -1222,28 +1581,34 @@ impl App {
                 && panes.passive.contains((mouse.column, mouse.row).into())
             {
                 let id = panes.passive_thread;
-                let handled = self.handle_passive_transcript_event(tui, id, event);
+                let handled = self.handle_passive_transcript_event(tui, app_server, id, event);
                 if mouse.kind == MouseEventKind::ScrollUp
                     && app_server.has_older_history(id)
                     && self
-                        .side_companions
-                        .get_mut(&id)
-                        .is_some_and(|pane| pane.view.needs_history(&pane.cells))
+                        .view_for_thread_mut(id)
+                        .is_some_and(ThreadView::transcript_needs_history)
                     && self.request_older_history_page(app_server, id)
-                    && let Some(pane) = self.side_companions.get_mut(&id)
+                    && let Some(peer) = self.view_for_thread_mut(id)
                 {
-                    pane.view.history = TranscriptHistoryState::LoadingOlder;
+                    peer.transcript_view.history = TranscriptHistoryState::LoadingOlder;
                 }
                 if handled || is_vertical_wheel {
                     return Ok(true);
                 }
             }
             #[cfg(target_os = "macos")]
-            if let Some((markdown, spoken, start, cell_id)) = self
-                .transcript_view
-                .pick_voice_paragraph(*mouse, self.chat_widget.thread_id(), &self.transcript_cells)
+            let thread_view = self.thread_views.current_mut();
+            #[cfg(target_os = "macos")]
+            if let Some((markdown, spoken, start, cell_id)) =
+                thread_view.transcript_view.pick_voice_paragraph(
+                    *mouse,
+                    thread_view.chat_widget.thread_id(),
+                    &thread_view.transcript_cells,
+                )
             {
-                self.transcript_view.end_selection(&self.transcript_cells);
+                thread_view
+                    .transcript_view
+                    .end_selection(&thread_view.transcript_cells);
                 if let Err(error) = self
                     .chat_widget
                     .read_from_paragraph(&markdown, spoken, start, cell_id)
@@ -1264,20 +1629,13 @@ impl App {
                 tui.frame_requester().schedule_frame();
                 return Ok(true);
             }
-            if composer_ready
-                && self.handle_composer_copy_event(tui, event, |tui, text| {
-                    tui.copy_transcript_selection(
-                        text,
-                        crate::clipboard_copy::CopyFormat::PlainText,
-                    )
-                })
-            {
+            if composer_ready && self.copy_composer_selection(tui, event) {
                 return Ok(true);
             }
             if composer_ready && self.chat_widget.handle_composer_mouse(*mouse) {
                 self.handle_composer_selection_release(tui, *mouse);
                 if !is_vertical_wheel {
-                    self.transcript_view.end_selection(&self.transcript_cells);
+                    self.end_transcript_selection();
                     self.transcript_view.end_select_mode();
                     self.transcript_view.cancel_search();
                     self.transcript_view.clear_activity_focus();
@@ -1297,6 +1655,8 @@ impl App {
         // Keys owned by the transcript and non-text keys still need fresh geometry immediately.
         if let TuiEvent::Key(key) = event
             && key.kind != KeyEventKind::Release
+            // Route this key against the hint it arrived on, before refreshing geometry.
+            && !self.chat_widget.interrupts_acknowledged_steer(*key)
             && (!self.chat_widget.is_in_paste_burst()
                 || self.transcript_view.is_search_editing()
                 || self.transcript_view.is_activity_focused()
@@ -1330,8 +1690,7 @@ impl App {
             && !self.transcript_view.is_select_mode()
             && self.keymap.app.select_transcript.is_pressed(*key)
         {
-            self.transcript_view
-                .begin_select_mode(&self.transcript_cells);
+            self.begin_transcript_selection();
             tui.frame_requester().schedule_frame();
             return Ok(true);
         }
@@ -1396,6 +1755,12 @@ impl App {
             self.close_transcript_overlay(tui);
             return Ok(true);
         }
+        let chat_scroll = match event {
+            TuiEvent::Key(key) if self.keymap.chat.scroll_up.is_pressed(*key) => Some(-1),
+            TuiEvent::Key(key) if self.keymap.chat.scroll_down.is_pressed(*key) => Some(1),
+            _ => None,
+        }
+        .filter(|_| self.active_keymap_contexts().allows_chat_scroll());
         let empty_enter_returns_to_latest = matches!(
             event,
             TuiEvent::Key(KeyEvent {
@@ -1408,6 +1773,7 @@ impl App {
             && self.transcript_view.can_return_to_latest();
         if let TuiEvent::Key(key) = event
             && !self.transcript_view.has_active_interaction()
+            && chat_scroll.is_none()
             && keymap_action_ids().any(|action| {
                 action.context != KeymapContext::Pager
                     && !matches!(action.action, "find_transcript" | "focus_activity")
@@ -1430,51 +1796,70 @@ impl App {
         {
             return Ok(false);
         }
-        let was_select_mode = self.transcript_view.is_select_mode();
+        let page = matches!(event, TuiEvent::Key(k) if k.kind != KeyEventKind::Release
+            && matches!(k.code, KeyCode::PageUp | KeyCode::PageDown) && k.modifiers.is_empty());
+        let rows = &mut self.agents_overview.cloud_rows;
+        if (is_vertical_wheel || page)
+            && let Some(reader) =
+                preview_reader(rows, &self.thread_views, &self.config, &self.keymap.pager)
+            && (page
+                || matches!(event, TuiEvent::Mouse(m) if reader.content_area.contains((m.column, m.row).into())))
+        {
+            reader.handle_input(tui, event.clone());
+            return Ok(true);
+        }
+        let thread_view = self.thread_views.current_mut();
+        let was_select_mode = thread_view.transcript_view.is_select_mode();
         let select_exit_key = Self::transcript_select_exit_key(event);
         let action = match event {
-            TuiEvent::Key(key) if was_select_mode && !self.transcript_view.is_search_editing() => {
-                if let Some(action) = self
+            TuiEvent::Key(_) if let Some(rows) = chat_scroll => {
+                thread_view.scroll_transcript(rows);
+                Some(ViewAction::Changed)
+            }
+            TuiEvent::Key(key)
+                if was_select_mode && !thread_view.transcript_view.is_search_editing() =>
+            {
+                if let Some(action) = thread_view
                     .transcript_view
-                    .handle_select_mode_key(*key, &self.transcript_cells)
+                    .handle_select_mode_key(*key, &thread_view.transcript_cells)
                 {
                     Some(action)
                 } else {
                     if self.keymap.app.find_transcript.is_pressed(*key)
                         || self.keymap.pager.find.is_pressed(*key)
                     {
-                        self.transcript_view.begin_search();
+                        thread_view.transcript_view.begin_search();
                     }
                     Some(ViewAction::Changed)
                 }
             }
             TuiEvent::Key(key)
-                if !self.transcript_view.is_search_editing()
+                if !thread_view.transcript_view.is_search_editing()
                     && self.keymap.app.find_transcript.is_pressed(*key) =>
             {
-                self.transcript_view.begin_search();
+                thread_view.transcript_view.begin_search();
                 Some(ViewAction::Changed)
             }
-            TuiEvent::Key(key) => self
+            TuiEvent::Key(key) => thread_view
                 .transcript_view
-                .handle_key(*key, &self.transcript_cells),
+                .handle_key(*key, &thread_view.transcript_cells),
             TuiEvent::Mouse(mouse) if modal_transcript_mouse => {
-                self.transcript_view.handle_selection_mouse(
+                thread_view.transcript_view.handle_selection_mouse(
                     *mouse,
-                    &self.transcript_cells,
-                    self.chat_widget.current_patch_approval(),
+                    &thread_view.transcript_cells,
+                    thread_view.chat_widget.current_patch_approval(),
                 )
             }
-            TuiEvent::Mouse(mouse) => self
+            TuiEvent::Mouse(mouse) => thread_view
                 .transcript_view
-                .handle_mouse(*mouse, &self.transcript_cells),
+                .handle_mouse(*mouse, &thread_view.transcript_cells),
             TuiEvent::Paste(text) => {
                 if self.transcript_view.is_select_mode()
                     && !self.transcript_view.is_search_editing()
                 {
                     return Ok(true);
                 }
-                self.transcript_view.end_selection(&self.transcript_cells);
+                self.end_transcript_selection();
                 if self.transcript_view.paste_search(text) {
                     Some(ViewAction::Changed)
                 } else {
@@ -1508,9 +1893,10 @@ impl App {
         };
         let resume_following = matches!(action, ViewAction::CopyAndFollow(_));
         if !matches!(action, ViewAction::ExitSelectMode) {
-            if let Some((characters, result)) = self.transcript_view.copy_action(
+            let thread_view = self.thread_views.current_mut();
+            if let Some((characters, result)) = thread_view.transcript_view.copy_action(
                 tui,
-                &self.transcript_cells,
+                &thread_view.transcript_cells,
                 &action,
                 crate::clipboard_copy::CopyFormat::Markdown,
             ) {
@@ -1518,7 +1904,7 @@ impl App {
                 if resume_following {
                     match result {
                         Ok(crate::clipboard_copy::CopyStatus::Confirmed) => {
-                            self.transcript_view.jump_to_latest();
+                            self.transcript_view.finish_select_copy();
                         }
                         Ok(crate::clipboard_copy::CopyStatus::Pending(id)) => {
                             if let Some(key) = select_exit_key {
@@ -1532,6 +1918,8 @@ impl App {
                         | Err(_) => {}
                     }
                 }
+            } else if let ViewAction::Dot(action) = action {
+                self.dot_message_action(tui, action);
             } else if let ViewAction::OpenLink(url) = action {
                 self.open_url_in_browser(url);
             } else if let ViewAction::OpenAgent(agent) = action
@@ -1546,12 +1934,7 @@ impl App {
             } else if let ViewAction::OpenDocument(link) = action
                 && let Some(source) = self.current_displayed_thread_id()
             {
-                self.app_event_tx.send(AppEvent::OpenSidebarDocument {
-                    from_transcript: true,
-                    backend_id: app_server.backend_id(),
-                    source,
-                    link,
-                });
+                self.open_transcript_link(tui, app_server, source, link);
             }
         }
         if was_select_mode && !self.transcript_view.is_select_mode() {
@@ -1581,11 +1964,16 @@ impl App {
             return;
         }
         let browsing_needs_history = self.browsing_needs_history();
-        let view = &mut self.transcript_view;
+        let thread_view = self.thread_views.current_mut();
+        let view = &mut thread_view.transcript_view;
         if !browsing_needs_history
-            && !view.needs_history(&self.transcript_cells)
+            && !view.needs_history(&thread_view.transcript_cells)
             && view.history != TranscriptHistoryState::LoadingBeginning
         {
+            return;
+        }
+        if self.chat_widget.dot_room.is_some() {
+            self.request_older_dot_messages();
             return;
         }
         if let Some(thread_id) = self.chat_widget.thread_id()

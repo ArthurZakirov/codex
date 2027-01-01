@@ -10,6 +10,7 @@ use codex_protocol::items::TurnItem;
 use codex_utils_stream_parser::strip_citations;
 use tokio_util::sync::CancellationToken;
 
+use crate::environment_selection::TurnEnvironmentSnapshot;
 use crate::function_tool::FunctionCallError;
 use crate::parse_turn_item;
 use crate::session::session::Session;
@@ -24,6 +25,7 @@ use codex_protocol::error::Result;
 use codex_protocol::memory_citation::MemoryCitation;
 use codex_protocol::models::FunctionCallOutputBody;
 use codex_protocol::models::FunctionCallOutputPayload;
+use codex_protocol::models::McpOutputMode;
 use codex_protocol::models::MessagePhase;
 use codex_protocol::models::ResponseInputItem;
 use codex_protocol::models::ResponseItem;
@@ -97,17 +99,21 @@ pub(crate) async fn record_completed_response_item_with_finalized_facts(
     finalized_facts: Option<&FinalizedTurnItemFacts>,
 ) {
     let turn_context = &step_context.turn;
+    let mut metadata = step_context
+        .sampled_through_sequence
+        .map(|sequence| CodexHarnessMetadata {
+            sampled_through_sequence: Some(sequence),
+            ..Default::default()
+        });
+    if let Some(handoff) = crate::agent::control::guardian_mcp_handoff(sess, step_context, item) {
+        metadata.get_or_insert_default().guardian_mcp_handoff = Some(handoff);
+    }
     sess.record_annotated_conversation_items(
         turn_context,
         &step_context.settings.model_info,
         vec![ResponseItemEnvelope {
             item: item.clone(),
-            metadata: step_context
-                .sampled_through_sequence
-                .map(|sequence| CodexHarnessMetadata {
-                    sampled_through_sequence: Some(sequence),
-                    ..Default::default()
-                }),
+            metadata,
         }],
     )
     .await;
@@ -282,12 +288,14 @@ pub(crate) struct FinalizedTurnItemFacts {
 
 pub(crate) async fn finalize_non_tool_response_item(
     sess: &Session,
+    environments: &TurnEnvironmentSnapshot,
     contributor_policy: TurnItemContributorPolicy<'_>,
     item: &ResponseItem,
     plan_mode: bool,
 ) -> Option<FinalizedTurnItem> {
     let turn_item =
-        handle_non_tool_response_item(sess, contributor_policy, item, plan_mode).await?;
+        handle_non_tool_response_item(sess, environments, contributor_policy, item, plan_mode)
+            .await?;
     let (memory_citation, last_agent_message, defers_mailbox_delivery_to_next_turn) =
         match &turn_item {
             TurnItem::AgentMessage(agent_message) => {
@@ -341,6 +349,7 @@ pub(crate) fn apply_answer_moderation(
         && answer.id == decision.item_id
     {
         answer.moderation = Some(codex_protocol::items::AgentMessageModeration {
+            prompt_wellbeing_results: decision.prompt_wellbeing_results.clone(),
             moderated: decision.moderated,
             display: decision.display.clone(),
         });
@@ -357,7 +366,7 @@ pub(crate) async fn handle_output_item_done(
     let mut output = OutputItemResult::default();
     let plan_mode = ctx.step_context.turn.mode() == ModeKind::Plan;
 
-    match ctx.step_context.tool_router.build_tool_call(item.clone()) {
+    match ctx.step_context.tool_router.build_tool_call(&item) {
         // The model emitted a tool call; log it, persist the item immediately, and queue the tool execution.
         Ok(Some(call)) => {
             call_trace::received(
@@ -428,6 +437,7 @@ pub(crate) async fn handle_output_item_done(
                 .observe_non_dispatched_call(&item);
             let finalized_turn_item = finalize_non_tool_response_item(
                 ctx.sess.as_ref(),
+                &ctx.step_context.environments,
                 TurnItemContributorPolicy::Run(ctx.turn_store.as_ref()),
                 &item,
                 plan_mode,
@@ -437,12 +447,12 @@ pub(crate) async fn handle_output_item_done(
                 .as_ref()
                 .map(|finalized| finalized.facts.clone());
             if let Some(mut finalized_turn_item) = finalized_turn_item {
+                let turn = &ctx.step_context.turn;
+                turn.turn_timing_state
+                    .remember_sampled_assistant_item(&finalized_turn_item.turn_item);
                 if previously_active_item.is_none() {
                     ctx.sess
-                        .emit_turn_item_started(
-                            &ctx.step_context.turn,
-                            &finalized_turn_item.turn_item,
-                        )
+                        .emit_turn_item_started(turn, &finalized_turn_item.turn_item)
                         .await;
                 }
 
@@ -467,7 +477,11 @@ pub(crate) async fn handle_output_item_done(
             output.last_agent_message = finalized_facts.and_then(|facts| facts.last_agent_message);
         }
         // The tool request should be answered directly (or was denied); push that response into the transcript.
-        Err(FunctionCallError::RespondToModel(message)) => {
+        Err(
+            FunctionCallError::RespondToModel(message)
+            | FunctionCallError::FailedBeforeExecution(message)
+            | FunctionCallError::Blocked(message),
+        ) => {
             ctx.sess
                 .services
                 .executed_tool_calls
@@ -504,6 +518,7 @@ pub(crate) async fn handle_output_item_done(
 
 pub(crate) async fn handle_non_tool_response_item(
     sess: &Session,
+    environments: &TurnEnvironmentSnapshot,
     contributor_policy: TurnItemContributorPolicy<'_>,
     item: &ResponseItem,
     plan_mode: bool,
@@ -520,6 +535,9 @@ pub(crate) async fn handle_non_tool_response_item(
         | ResponseItem::WebSearchCall { .. } => {
             let mut turn_item = parse_turn_item(item)?;
             finalize_turn_item(sess, contributor_policy, &mut turn_item, plan_mode).await;
+            if let TurnItem::AgentMessage(message) = &mut turn_item {
+                message.file_environment = environments.message_file_environment();
+            }
             Some(turn_item)
         }
         ResponseItem::FunctionCallOutput { .. }
@@ -626,7 +644,7 @@ pub(crate) fn response_input_to_response_item(input: &ResponseInputItem) -> Opti
             internal_chat_message_metadata_passthrough: None,
         }),
         ResponseInputItem::McpToolCallOutput { call_id, output } => {
-            let output = output.as_function_call_output_payload();
+            let output = output.as_function_call_output_payload(McpOutputMode::PreferStructured);
             Some(ResponseItem::FunctionCallOutput {
                 id: None,
                 call_id: Some(call_id.clone()),
