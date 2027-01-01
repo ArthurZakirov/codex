@@ -656,6 +656,39 @@ async fn realtime_error_observed_before_sleep_remains_visible_if_dispatched_afte
 }
 
 #[tokio::test]
+async fn dictation_accepts_backend_start_only_after_offer_is_ready() {
+    let (mut chat, _sender, _events, _ops) = make_chatwidget_manual_with_sender().await;
+    let thread_id = ThreadId::new();
+    chat.thread_id = Some(thread_id);
+    start_voice_attempt_for_test(&mut chat, thread_id, 2);
+    chat.realtime_conversation.dictation = true;
+    let (abort, _registration) = AbortHandle::new_pair();
+    chat.realtime_conversation.startup_abort = Some(abort);
+    let started = ServerNotification::ThreadRealtimeStarted(
+        codex_app_server_protocol::ThreadRealtimeStartedNotification {
+            thread_id: thread_id.to_string(),
+            realtime_session_id: None,
+            version: codex_protocol::protocol::RealtimeConversationVersion::V2,
+        },
+    );
+    chat.handle_server_notification(started.clone(), None);
+    assert!(!chat.realtime_conversation.backend_started);
+
+    chat.begin_dictation_attachment();
+    chat.handle_server_notification(started, None);
+    assert!(chat.realtime_conversation.backend_started);
+    assert_eq!(
+        chat.realtime_conversation.phase,
+        RealtimeConversationPhase::Starting
+    );
+    chat.on_realtime_webrtc_connected(/*attempt_id*/ 2, Ok(()));
+    assert_eq!(
+        chat.realtime_conversation.phase,
+        RealtimeConversationPhase::Active
+    );
+}
+
+#[tokio::test]
 async fn voice_waits_for_peer_when_backend_starts_first() {
     let (mut chat, _sender, _events, _ops) = make_chatwidget_manual_with_sender().await;
     chat.realtime_conversation.phase = RealtimeConversationPhase::Starting;

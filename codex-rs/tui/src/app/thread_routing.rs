@@ -982,6 +982,7 @@ impl App {
                     return Ok(true);
                 }
                 if *dictation {
+                    widget.begin_dictation_attachment();
                     app_server
                         .start_realtime_dictation(
                             *realtime_thread_id,

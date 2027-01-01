@@ -1178,6 +1178,12 @@ impl ChatWidget {
             .then_some(self.realtime_conversation.attempt_id)
     }
 
+    pub(crate) fn begin_dictation_attachment(&mut self) {
+        // Dictation receives both Started and the SDP answer from app-server.
+        // The offer is complete, so those notifications now belong to this attempt.
+        self.realtime_conversation.startup_abort = None;
+    }
+
     pub(crate) fn begin_call_negotiation(&mut self) -> futures::future::AbortRegistration {
         let (abort, registration) = AbortHandle::new_pair();
         self.realtime_conversation.startup_abort = Some(abort);
