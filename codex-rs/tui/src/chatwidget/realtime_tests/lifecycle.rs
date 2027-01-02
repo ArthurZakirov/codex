@@ -773,6 +773,34 @@ async fn replacing_an_attachment_keeps_the_new_offer_until_its_started_event() {
 }
 
 #[tokio::test]
+async fn failed_dictation_handshake_retries_once_without_waiting_for_a_close() {
+    let (mut chat, _sender, _events, mut ops) = make_chatwidget_manual_with_sender().await;
+    let thread = ThreadId::new();
+    chat.thread_id = Some(thread);
+    start_voice_attempt_for_test(&mut chat, thread, 0);
+    chat.realtime_conversation.dictation = true;
+    chat.realtime_conversation.microphone_muted = true;
+    chat.bottom_pane.append_dictated_text("Ein Entwurf");
+    let reset = "stream disconnected before completion: failed to connect realtime websocket: WebSocket protocol error: Connection reset without closing handshake";
+    chat.on_realtime_error(reset.into(), RealtimeFailureCause::Backend);
+    assert_eq!(
+        chat.realtime_conversation.phase,
+        RealtimeConversationPhase::Starting
+    );
+    assert_ne!(chat.realtime_conversation.attempt_id, 0);
+    assert!(chat.realtime_conversation.microphone_muted);
+    assert!(chat.realtime_conversation.dictation);
+    chat.on_realtime_error(reset.into(), RealtimeFailureCause::Backend);
+    assert_eq!(
+        chat.realtime_conversation.phase,
+        RealtimeConversationPhase::Inactive
+    );
+    assert!(chat.realtime_conversation.call.is_none());
+    assert_eq!(chat.bottom_pane.composer_text(), "Ein Entwurf");
+    assert!(ops.try_recv().is_err());
+}
+
+#[tokio::test]
 async fn interrupted_dictation_keeps_draft_and_mute_and_waits_for_cleanup() {
     for message in [
         "Your session hit the maximum duration of 60 minutes.",

@@ -2644,6 +2644,25 @@ impl ChatWidget {
             }
             return;
         }
+        // A failed websocket handshake never attached. Core reports the start
+        // error without a close, so waiting for a stop can strand the draft.
+        if self.realtime_conversation.phase == RealtimeConversationPhase::Starting
+            && self.realtime_conversation.dictation
+            && !self.realtime_conversation.backend_started
+            && !self.realtime_conversation.is_cloud_call
+            && cause == RealtimeFailureCause::Backend
+            && message.contains("failed to connect realtime websocket:")
+            && recoverable_dictation_error(&message)
+        {
+            if self.realtime_conversation.startup_retry == StartupRetry::Available {
+                self.on_realtime_conversation_closed(Some("transport_closed".into()));
+            } else {
+                self.record_realtime_failure(cause);
+                self.reset_realtime_conversation();
+                self.add_realtime_error(message);
+            }
+            return;
+        }
         if self.realtime_conversation.phase == RealtimeConversationPhase::Active
             && self.realtime_conversation.dictation
             && cause == RealtimeFailureCause::Backend
