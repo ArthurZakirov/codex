@@ -24,6 +24,55 @@ async fn returning_to_another_thread_discards_stale_focus_replay() {
 }
 
 #[cfg(target_os = "macos")]
+#[test]
+fn herdr_background_launch_is_distinct_from_unknown_focus() {
+    use super::super::focus::selected_terminal;
+    let active = br#"{"agent":"t2"}"#;
+    assert_eq!(selected_terminal("t1", active), Some(false));
+    assert_eq!(selected_terminal("t2", active), Some(true));
+    assert_eq!(selected_terminal("t1", br#"{"agent":null}"#), Some(false));
+    assert_eq!(selected_terminal("t1", b"{}"), None);
+    assert_eq!(selected_terminal("t1", b"invalid"), None);
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn repeated_focus_handoffs_release_the_call_even_before_stop_acknowledgement() {
+    use super::super::focus::Mode;
+    use crate::tui::TuiEvent;
+
+    let (mut a, _, _, _) = make_chatwidget_manual_with_sender().await;
+    let (mut b, _, _, _) = make_chatwidget_manual_with_sender().await;
+    let first = ThreadId::new();
+    let second = ThreadId::new();
+    let directory = tempfile::tempdir().unwrap();
+
+    for _ in 0..2 {
+        for (chat, thread) in [(&mut a, first), (&mut b, second)] {
+            chat.thread_id = Some(thread);
+            chat.handle_voice_focus_mode(&TuiEvent::FocusGained, true, Mode::FollowFocus);
+            assert_eq!(chat.voice_focus_start.map(|(id, _)| id), Some(thread));
+            activate_voice_for_thread(chat, thread);
+            chat.realtime_conversation.dictation = true;
+            chat.realtime_conversation.call = Some(codex_realtime_webrtc::VoiceCall::new(
+                directory.path().join("voice.lock"),
+            ));
+            chat.handle_voice_focus_mode(&TuiEvent::FocusLost, true, Mode::FollowFocus);
+            chat.realtime_conversation.phase = RealtimeConversationPhase::Stopping;
+            chat.yield_voice_to_focused_tab();
+            assert!(chat.realtime_conversation.call.is_none());
+            assert!(!chat.voice_focus_allows_playback);
+            chat.realtime_stop_submitted();
+            assert!(!chat.realtime_conversation_is_running());
+            chat.schedule_voice_focus_start();
+            assert!(chat.voice_focus_start.is_none());
+            chat.handle_voice_focus_mode(&TuiEvent::FocusLost, true, Mode::FollowFocus);
+            assert!(!chat.voice_focus_allows_playback);
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
 #[tokio::test]
 async fn dictation_focus_modes_release_or_keep_the_owning_session() {
     use super::super::focus::Mode;
@@ -724,6 +773,34 @@ async fn replacing_an_attachment_keeps_the_new_offer_until_its_started_event() {
 }
 
 #[tokio::test]
+async fn failed_dictation_handshake_retries_once_without_waiting_for_a_close() {
+    let (mut chat, _sender, _events, mut ops) = make_chatwidget_manual_with_sender().await;
+    let thread = ThreadId::new();
+    chat.thread_id = Some(thread);
+    start_voice_attempt_for_test(&mut chat, thread, 0);
+    chat.realtime_conversation.dictation = true;
+    chat.realtime_conversation.microphone_muted = true;
+    chat.bottom_pane.append_dictated_text("Ein Entwurf");
+    let reset = "stream disconnected before completion: failed to connect realtime websocket: WebSocket protocol error: Connection reset without closing handshake";
+    chat.on_realtime_error(reset.into(), RealtimeFailureCause::Backend);
+    assert_eq!(
+        chat.realtime_conversation.phase,
+        RealtimeConversationPhase::Starting
+    );
+    assert_ne!(chat.realtime_conversation.attempt_id, 0);
+    assert!(chat.realtime_conversation.microphone_muted);
+    assert!(chat.realtime_conversation.dictation);
+    chat.on_realtime_error(reset.into(), RealtimeFailureCause::Backend);
+    assert_eq!(
+        chat.realtime_conversation.phase,
+        RealtimeConversationPhase::Inactive
+    );
+    assert!(chat.realtime_conversation.call.is_none());
+    assert_eq!(chat.bottom_pane.composer_text(), "Ein Entwurf");
+    assert!(ops.try_recv().is_err());
+}
+
+#[tokio::test]
 async fn interrupted_dictation_keeps_draft_and_mute_and_waits_for_cleanup() {
     for message in [
         "Your session hit the maximum duration of 60 minutes.",
@@ -752,6 +829,74 @@ async fn interrupted_dictation_keeps_draft_and_mute_and_waits_for_cleanup() {
         assert!(chat.realtime_conversation.dictation);
         assert_eq!(chat.bottom_pane.composer_text(), "Ein Entwurf");
     }
+}
+
+#[tokio::test]
+async fn active_dictation_reset_recovers_in_either_close_and_stop_order() {
+    let reset = "stream disconnected before completion: failed to connect realtime websocket: WebSocket protocol error: Connection reset without closing handshake";
+    for reason in ["error", "transport_closed"] {
+        for close_first in [true, false] {
+            let (mut chat, _sender, _events, mut ops) = make_chatwidget_manual_with_sender().await;
+            let thread = activate_voice(&mut chat);
+            let (observer, _activate) = watch_session_lock(&chat, thread);
+            tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                while !observer.is_ready() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("active dictation must have a ready lock observer");
+            chat.realtime_conversation.session_lock = Some(observer);
+            chat.realtime_conversation.dictation = true;
+            chat.realtime_conversation.microphone_muted = true;
+            chat.bottom_pane.append_dictated_text("Ein Entwurf");
+
+            chat.on_realtime_error(reset.into(), RealtimeFailureCause::Backend);
+            assert!(
+                matches!(ops.try_recv(), Ok(AppCommand::RealtimeConversationStop { thread_id }) if thread_id == thread)
+            );
+            if close_first {
+                chat.on_realtime_conversation_closed(Some(reason.to_owned()));
+            } else {
+                chat.realtime_stop_submitted();
+            }
+            assert_eq!(
+                chat.realtime_conversation.phase,
+                RealtimeConversationPhase::Stopping
+            );
+            if close_first {
+                chat.realtime_stop_submitted();
+            } else {
+                chat.on_realtime_conversation_closed(Some(reason.to_owned()));
+            }
+
+            let attempt = chat.realtime_conversation.attempt_id;
+            assert_ne!(attempt, 0);
+            assert!(chat.is_starting_realtime_attempt(thread, attempt));
+            assert!(chat.realtime_conversation.microphone_muted);
+            assert_eq!(chat.bottom_pane.composer_text(), "Ein Entwurf");
+            chat.on_realtime_conversation_closed(Some("requested".into()));
+            assert!(chat.is_starting_realtime_attempt(thread, attempt));
+            assert!(ops.try_recv().is_err());
+        }
+    }
+}
+
+#[tokio::test]
+async fn stop_after_dictation_transport_loss_prevents_renewal() {
+    let (mut chat, _sender, _events, _ops) = make_chatwidget_manual_with_sender().await;
+    activate_voice(&mut chat);
+    chat.realtime_conversation.dictation = true;
+    chat.on_realtime_error(
+        "WebSocket protocol error: Connection reset without closing handshake".into(),
+        RealtimeFailureCause::Backend,
+    );
+    chat.on_realtime_conversation_closed(Some("error".into()));
+    chat.stop_realtime_conversation();
+    chat.realtime_stop_submitted();
+
+    assert!(!chat.realtime_conversation_is_running());
+    assert!(chat.realtime_conversation.call.is_none());
 }
 
 #[tokio::test]

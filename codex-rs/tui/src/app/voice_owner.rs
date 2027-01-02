@@ -282,9 +282,12 @@ impl App {
             if previous_dictation
                 && !self.reconnect.offline
                 && self.voice_owner_thread_id().is_none()
-                && self.chat_widget.thread_id() != Some(thread_id)
+                && let Some(selected) = self.chat_widget.thread_id()
+                && selected != thread_id
             {
-                self.chat_widget.maybe_auto_start_dictation();
+                self.app_event_tx.send(AppEvent::AutoStartDictation {
+                    thread_id: selected,
+                });
             }
         }
     }

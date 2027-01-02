@@ -2782,7 +2782,7 @@ impl App {
                     && self.chat_widget.thread_id() == Some(thread_id)
                     && self.voice_owner_thread_id().is_none()
                 {
-                    self.chat_widget.maybe_auto_start_dictation();
+                    self.chat_widget.maybe_auto_start_dictation().await;
                 }
             }
             AppEvent::ResetRemovedVoice(key, thread_id, ready) => {

@@ -885,7 +885,8 @@ impl App {
         {
             let overlay_closed = self.overlay.is_none();
             self.chat_widget
-                .handle_voice_focus_event(&event, overlay_closed);
+                .handle_voice_focus_event(&event, overlay_closed)
+                .await;
         }
         #[cfg(unix)]
         if let Some(message) = tui.event_broker.take_suspend_timeout_message() {

@@ -983,6 +983,12 @@ impl App {
                 }
                 if *dictation {
                     widget.begin_dictation_attachment();
+                    // Dictation bypasses RealtimeCallCreated. A stop from the previous
+                    // attachment must not suppress the next stop on this same thread.
+                    self.threads
+                        .overview
+                        .voice_stop
+                        .take_if(|id| *id == thread_id);
                     app_server
                         .start_realtime_dictation(
                             *realtime_thread_id,

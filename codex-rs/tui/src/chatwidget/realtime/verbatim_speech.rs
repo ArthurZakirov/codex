@@ -201,6 +201,37 @@ pub(super) struct SpeechQueueItem {
     replay: bool,
 }
 
+/// Run a real input handler with one active utterance and two queued messages.
+/// Keep the receiver here so the fixture never starts the native synthesizer.
+#[cfg(test)]
+pub(super) fn assert_current_narration_interrupted(
+    chat: &mut ChatWidget,
+    input: impl FnOnce(&mut ChatWidget),
+) {
+    let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+    let (paused, _pause_receiver) = tokio::sync::watch::channel(false);
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let generation = Arc::new(AtomicU64::new(0));
+    chat.realtime_conversation.verbatim_speech_control = Some(SpeechPlaybackControl {
+        paused,
+        active: Arc::new(AtomicBool::new(true)),
+        cancelled: Arc::clone(&cancelled),
+        interruption_generation: Arc::clone(&generation),
+    });
+    chat.realtime_conversation.verbatim_speech_sender = Some(sender);
+    chat.play_verbatim_speech("Commentary").unwrap();
+    chat.play_verbatim_speech("Final answer").unwrap();
+
+    input(chat);
+
+    assert!(speech_should_stop(&cancelled, &generation, 0));
+    assert!(!cancelled.load(Ordering::Acquire));
+    assert!(!receiver.is_closed());
+    assert_eq!(receiver.try_recv().unwrap().spoken, "Commentary");
+    assert_eq!(receiver.try_recv().unwrap().spoken, "Final answer");
+    assert!(receiver.try_recv().is_err());
+}
+
 struct SpokenHighlightGuard {
     position: Arc<Mutex<Option<SpokenLine>>>,
     frames: FrameRequester,

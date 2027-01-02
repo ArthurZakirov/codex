@@ -148,12 +148,13 @@ pub(super) enum RealtimeAgentItemOrigin {
     },
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 enum RealtimeTurnOrigin {
     Typed {
         input_generation: u64,
     },
     Delegated {
+        user_item_id: String,
         may_speak: bool,
         input_generation: u64,
     },
@@ -180,6 +181,7 @@ pub(super) struct RealtimeConversationUiState {
     call: Option<VoiceCall>,
     taken_over: bool,
     stop_submitted: bool,
+    dictation_close_before_stop_ack: Option<String>,
     session_lock: Option<session_lock::SessionLock>,
     #[cfg(target_os = "linux")]
     sleep_session: Option<crate::system_sleep::VoiceSession>,
@@ -665,12 +667,21 @@ impl ChatWidget {
         settings.enabled && settings.auto_start
     }
 
-    pub(crate) fn maybe_auto_start_dictation(&mut self) {
+    pub(crate) async fn maybe_auto_start_dictation(&mut self) {
         if !Self::dictation_auto_start_enabled() || self.realtime_conversation_is_running() {
             return;
         }
         #[cfg(target_os = "macos")]
         if self.voice_focus_mode() == focus::Mode::FollowFocus {
+            if focus::herdr_tab_selected().await == Some(false) {
+                self.handle_voice_focus_mode(
+                    &crate::tui::TuiEvent::FocusLost,
+                    false,
+                    focus::Mode::FollowFocus,
+                );
+                self.yield_voice_to_focused_tab();
+                return;
+            }
             self.schedule_voice_focus_start();
             return;
         }
@@ -689,6 +700,13 @@ impl ChatWidget {
     pub(crate) fn toggle_realtime_conversation(&mut self) {
         #[cfg(target_os = "macos")]
         {
+            // F8 during a focus transfer must not cancel the pending request.
+            if !self.realtime_conversation_is_running()
+                && (self.voice_focus_background || self.voice_focus_start.is_some())
+                && self.voice_focus_mode() == focus::Mode::FollowFocus
+            {
+                return;
+            }
             self.voice_focus_start = None;
             self.voice_handoff_request = None;
         }
@@ -763,6 +781,13 @@ impl ChatWidget {
         let lease = if verbatim_speech::enabled() || dictation {
             match audio_lease::acquire() {
                 Ok(lease) => Some(lease),
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::WouldBlock
+                        && self.voice_focus_mode() == focus::Mode::FollowFocus =>
+                {
+                    self.schedule_voice_focus_start();
+                    return;
+                }
                 Err(error) => {
                     self.add_error_message(format!("Unable to start Voice: {error}"));
                     return;
@@ -863,14 +888,16 @@ impl ChatWidget {
 
     #[cfg(target_os = "macos")]
     fn schedule_voice_focus_start(&mut self) {
-        if let Some(thread_id) = self.thread_id() {
+        if !self.voice_focus_background
+            && let Some(thread_id) = self.thread_id()
+        {
             self.voice_focus_start = Some((thread_id, Instant::now() + Duration::from_secs(5)));
             self.frame_requester.schedule_frame();
         }
     }
 
     #[cfg(target_os = "macos")]
-    pub(crate) fn handle_voice_focus_event(
+    pub(crate) async fn handle_voice_focus_event(
         &mut self,
         event: &crate::tui::TuiEvent,
         allow_auto_start: bool,
@@ -887,7 +914,15 @@ impl ChatWidget {
             || self.realtime_dictation_is_running()
             || dictation_settings().enabled
         {
-            self.handle_voice_focus_mode(event, allow_auto_start, self.voice_focus_mode());
+            let mode = self.voice_focus_mode();
+            self.handle_voice_focus_mode(event, allow_auto_start, mode);
+            if matches!(event, TuiEvent::FocusLost)
+                && mode == focus::Mode::FollowFocus
+                && self.voice_focus_allows_playback
+                && focus::herdr_tab_selected().await == Some(false)
+            {
+                self.yield_voice_to_focused_tab();
+            }
         }
     }
 
@@ -905,11 +940,13 @@ impl ChatWidget {
                 self.voice_focus_start = None;
                 self.voice_handoff_request = None;
                 self.voice_focus_background = mode == focus::Mode::FollowFocus;
-                self.voice_focus_allows_playback = mode != focus::Mode::StopOnBlur;
-                if self.voice_focus_background
-                    && (self.realtime_conversation_is_running()
-                        || self.realtime_verbatim_speech_active())
-                {
+                // Preserve an existing session in other apps, but never let an
+                // idle background tab claim audio for a new reply.
+                let owns_audio = self.realtime_conversation_is_running()
+                    || self.realtime_verbatim_speech_active();
+                self.voice_focus_allows_playback =
+                    mode == focus::Mode::Manual || (self.voice_focus_background && owns_audio);
+                if self.voice_focus_background && owns_audio {
                     self.frame_requester.schedule_frame();
                 }
                 if !self.voice_focus_allows_playback {
@@ -931,8 +968,7 @@ impl ChatWidget {
                     if mode == focus::Mode::FollowFocus {
                         if matches!(audio_lease::request_handoff(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock)
                         {
-                            self.voice_focus_allows_playback = false;
-                            self.stop_realtime_conversation();
+                            self.yield_voice_to_focused_tab();
                         } else {
                             self.frame_requester
                                 .schedule_frame_in(Duration::from_millis(100));
@@ -1000,6 +1036,18 @@ impl ChatWidget {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    fn yield_voice_to_focused_tab(&mut self) {
+        self.voice_focus_allows_playback = false;
+        // Never wait for a backend close to release the logical call.
+        // Native audio stays leased until the host exits.
+        self.realtime_conversation.call.take();
+        if self.realtime_conversation_is_running() {
+            self.realtime_conversation.taken_over = true;
+        }
+        self.stop_realtime_conversation();
+    }
+
     pub(crate) fn realtime_stop_submitted(&mut self) {
         if self.realtime_conversation.phase == RealtimeConversationPhase::Stopping {
             // Core may acknowledge the stop without emitting a close if startup
@@ -1011,6 +1059,12 @@ impl ChatWidget {
             if self.realtime_conversation.taken_over {
                 // Attachment can end without a close event. Free terminal-wide controls too.
                 self.reset_realtime_conversation();
+            } else if let Some(reason) = self
+                .realtime_conversation
+                .dictation_close_before_stop_ack
+                .take()
+            {
+                self.on_realtime_conversation_closed(Some(reason));
             } else if !self.realtime_retry_cleanup_pending() {
                 self.realtime_conversation.call.take();
             }
@@ -1411,7 +1465,12 @@ impl ChatWidget {
         }
     }
 
-    pub(super) fn note_realtime_user_item_started(&mut self, turn_id: &str, items: &[UserInput]) {
+    pub(super) fn note_realtime_user_item_started(
+        &mut self,
+        turn_id: &str,
+        item_id: &str,
+        items: &[UserInput],
+    ) {
         if !matches!(
             self.realtime_conversation.phase,
             RealtimeConversationPhase::Starting | RealtimeConversationPhase::Active
@@ -1436,6 +1495,12 @@ impl ChatWidget {
         if let Some(input) = realtime_delegation_input(items)
             && !matches_local_typed_input
         {
+            // A duplicate start must not consume a new draft or rearm an answer.
+            if matches!(self.realtime_conversation.turn_origins.get(turn_id),
+                Some(RealtimeTurnOrigin::Delegated { user_item_id, .. }) if user_item_id == item_id)
+            {
+                return;
+            }
             // The conversational service can also hand the same caption to Codex.
             // Once that arrives, Enter should not send that caption again.
             let pending = &mut self.realtime_conversation.pending_voice_message;
@@ -1474,6 +1539,10 @@ impl ChatWidget {
             let typed_turn = typed_turn_generation.is_some() && !voice_supersedes_typed_turn;
             let may_speak = !transcript_tail_flush && !stale_voice_input && !typed_turn;
             if may_speak {
+                // A new question on the same turn also supersedes speech that
+                // was already queued at item completion (may_speak is false).
+                let same_turn =
+                    delegated_turn_generation == Some(self.realtime_conversation.input_generation);
                 let replaces_current_delegation = self
                     .realtime_conversation
                     .turn_origins
@@ -1484,10 +1553,13 @@ impl ChatWidget {
                             RealtimeTurnOrigin::Delegated {
                                 may_speak: true,
                                 input_generation,
+                                ..
                             } if *input_generation == self.realtime_conversation.input_generation
                         )
                     });
-                if !self.realtime_conversation.latest_input_was_voice || replaces_current_delegation
+                if !self.realtime_conversation.latest_input_was_voice
+                    || same_turn
+                    || replaces_current_delegation
                 {
                     self.realtime_conversation.input_generation = self
                         .realtime_conversation
@@ -1505,6 +1577,7 @@ impl ChatWidget {
                 self.realtime_conversation.latest_input_was_voice = true;
             }
             let delegated_origin = RealtimeTurnOrigin::Delegated {
+                user_item_id: item_id.to_owned(),
                 may_speak,
                 input_generation: self.realtime_conversation.input_generation,
             };
@@ -1618,6 +1691,7 @@ impl ChatWidget {
             Some(RealtimeTurnOrigin::Delegated {
                 may_speak,
                 input_generation,
+                ..
             }) => RealtimeAgentItemOrigin::Delegated {
                 may_speak: *may_speak,
                 completed: false,
@@ -1771,6 +1845,12 @@ impl ChatWidget {
         };
         let input_generation = *input_generation;
         let suppressed_nonfinal = *suppressed_nonfinal;
+        // Only turn completion can identify an unphased, unmarked item as
+        // the final answer. A provisional guess must not consume the speech slot.
+        if suppressed_nonfinal && self.turn_lifecycle.completing_turn_id.as_deref() != Some(turn_id)
+        {
+            return;
+        }
         if input_generation != self.realtime_conversation.input_generation {
             return;
         }
@@ -1798,6 +1878,7 @@ impl ChatWidget {
         let Some(RealtimeTurnOrigin::Delegated {
             may_speak,
             input_generation: turn_input_generation,
+            ..
         }) = self.realtime_conversation.turn_origins.get_mut(turn_id)
         else {
             return;
@@ -1871,6 +1952,61 @@ impl ChatWidget {
                 pending.turn_id != turn_id || pending.state != PendingSpeechState::AwaitingTurn
             });
         }
+    }
+
+    pub(super) fn discard_realtime_speech_for_turn(&mut self, turn_id: &str) {
+        // The RPC may still be in the app queue. Removing its delivery ID makes
+        // the existing dispatch guard reject it without touching other turns.
+        self.realtime_conversation
+            .pending_speech
+            .retain(|delivery| delivery.turn_id != turn_id);
+    }
+
+    pub(super) fn pending_realtime_answer_key(&self) -> Option<(String, String)> {
+        let key = self.transcript.last_completed_agent_message.as_ref()?;
+        self.realtime_conversation
+            .pending_speech
+            .iter()
+            .any(|delivery| {
+                delivery.rendered_in_history
+                    && delivery.state == PendingSpeechState::AwaitingTurn
+                    && delivery.turn_id == key.0
+                    && delivery.item.id() == key.1
+            })
+            .then(|| key.clone())
+    }
+
+    /// Reconcile a correction to an already visible answer, including a final
+    /// that no longer fits the bounded speech buffer. Never replay the old text.
+    pub(super) fn reconcile_realtime_final(
+        &mut self,
+        turn_id: &str,
+        item: &ThreadItemPayload,
+    ) -> bool {
+        let ThreadItemPayload::AgentMessage { id, text, .. } = item else {
+            return false;
+        };
+        if text.trim().is_empty() {
+            return false;
+        }
+        let Some(index) = self.realtime_conversation.pending_speech.iter().position(|delivery| {
+            delivery.rendered_in_history && delivery.turn_id == turn_id
+                && matches!(&delivery.item, ThreadItemPayload::AgentMessage { id: previous_id, text: previous, .. }
+                    if previous_id == id && previous.trim() != text.trim())
+        }) else { return false; };
+        self.realtime_conversation.pending_speech.remove(index);
+        let key = (turn_id.to_owned(), id.clone());
+        if let Some(RealtimeAgentItemOrigin::Delegated {
+            may_speak,
+            completed,
+            ..
+        }) = self.realtime_conversation.agent_items.get_mut(&key)
+        {
+            *may_speak = false;
+            *completed = false;
+        }
+        self.transcript.last_flushed_agent_message = Some(key);
+        true
     }
 
     pub(crate) fn has_pending_realtime_speech(&self, delivery_id: u64) -> bool {
@@ -2598,6 +2734,25 @@ impl ChatWidget {
             }
             return;
         }
+        // A failed websocket handshake never attached. Core reports the start
+        // error without a close, so waiting for a stop can strand the draft.
+        if self.realtime_conversation.phase == RealtimeConversationPhase::Starting
+            && self.realtime_conversation.dictation
+            && !self.realtime_conversation.backend_started
+            && !self.realtime_conversation.is_cloud_call
+            && cause == RealtimeFailureCause::Backend
+            && message.contains("failed to connect realtime websocket:")
+            && recoverable_dictation_error(&message)
+        {
+            if self.realtime_conversation.startup_retry == StartupRetry::Available {
+                self.on_realtime_conversation_closed(Some("transport_closed".into()));
+            } else {
+                self.record_realtime_failure(cause);
+                self.reset_realtime_conversation();
+                self.add_realtime_error(message);
+            }
+            return;
+        }
         if self.realtime_conversation.phase == RealtimeConversationPhase::Active
             && self.realtime_conversation.dictation
             && cause == RealtimeFailureCause::Backend
@@ -2679,7 +2834,19 @@ impl ChatWidget {
         let cloud_stop = stopping && is_cloud_call;
         // Cloud emits one terminal notification. Accept its actual reason so a failed
         // stop exchange records the transport failure rather than a successful hangup.
-        if stopping && !cloud_stop && reason.as_deref() != Some("requested") {
+        // Local V2 dictation has no detached logical session. When the socket
+        // dies first, Core can emit only "error" or "transport_closed". Wait
+        // for the pending stop RPC too, so it cannot close a fresh attempt.
+        let dictation_ended = stopping
+            && !cloud_stop
+            && !system_sleep
+            && self.realtime_conversation.dictation
+            && matches!(reason.as_deref(), Some("error" | "transport_closed"));
+        if dictation_ended && !self.realtime_conversation.stop_submitted {
+            self.realtime_conversation.dictation_close_before_stop_ack = reason;
+            return;
+        }
+        if stopping && !cloud_stop && !dictation_ended && reason.as_deref() != Some("requested") {
             if !system_sleep {
                 return;
             }

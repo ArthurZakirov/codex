@@ -24,7 +24,8 @@ use codex_protocol::models::MessagePhase;
 use pretty_assertions::assert_eq;
 use std::path::Path;
 
-fn normalize_voice_snapshot_directory(rendered: &str, cwd: &Path) -> String {
+fn normalize_voice_snapshot(rendered: &str, cwd: &Path) -> String {
+    let header = format!("  >_ OpenAI Codex (v{})", crate::version::CODEX_CLI_VERSION);
     let cwd = cwd.display().to_string();
     let placeholder = "/tmp/project";
     let padded_placeholder = format!(
@@ -35,6 +36,13 @@ fn normalize_voice_snapshot_directory(rendered: &str, cwd: &Path) -> String {
         .replace(&cwd, &padded_placeholder)
         .lines()
         .map(str::trim_end)
+        .map(|line| {
+            if line == header {
+                "  >_ OpenAI Codex (v0.0.0)"
+            } else {
+                line
+            }
+        })
         .collect::<Vec<_>>()
         .join("\n")
 }
@@ -43,7 +51,7 @@ fn normalize_voice_snapshot_directory(rendered: &str, cwd: &Path) -> String {
 fn voice_snapshot_directory_keeps_header_width_for_windows_paths() {
     let rendered = "│ directory: C:\\tmp\\project              │\n  gpt-test · C:\\tmp\\project";
     assert_eq!(
-        normalize_voice_snapshot_directory(rendered, Path::new("C:\\tmp\\project")),
+        normalize_voice_snapshot(rendered, Path::new("C:\\tmp\\project")),
         "│ directory: /tmp/project                │\n  gpt-test · /tmp/project"
     );
 }
@@ -141,6 +149,57 @@ async fn next_voice_event(
         color_eyre::eyre::bail!("app event channel closed during voice request");
     })
     .await?
+}
+
+#[tokio::test]
+async fn repeated_dictation_handoffs_send_one_stop_per_attachment() -> Result<()> {
+    let (mut app, _events, _ops) = make_test_app_with_channels().await;
+    let (mut server, rpc, proxy) = start_recording_realtime_speech_app_server(
+        &app.config,
+        RealtimeRequestBehavior::AcceptStart,
+    )
+    .await?;
+    let started = server.start_thread(&app.config).await?;
+    let thread_id = started.session.thread_id;
+    app.bind_thread_view(Some(thread_id));
+    app.chat_widget.handle_thread_session_quiet(started.session);
+    let mut tui = crate::tui::test_support::make_test_tui()?;
+
+    for attempt_id in 1..=2 {
+        crate::chatwidget::start_voice_attempt_for_test(
+            &mut app.chat_widget,
+            thread_id,
+            attempt_id,
+        );
+        Box::pin(app.handle_event(
+            &mut tui,
+            &mut server,
+            AppEvent::CodexOp(Op::RealtimeConversationStart {
+                thread_id,
+                attempt_id,
+                dictation: true,
+                offer_sdp: String::from("v=0\r\n").into(),
+            }),
+        ))
+        .await?;
+        // The archive worker and UI can both submit a stop for one attachment.
+        for _ in 0..2 {
+            Box::pin(app.handle_event(
+                &mut tui,
+                &mut server,
+                AppEvent::CodexOp(Op::RealtimeConversationStop { thread_id }),
+            ))
+            .await?;
+        }
+        assert_eq!(
+            recorded_params(&rpc, "thread/realtime/stop").len(),
+            attempt_id as usize
+        );
+    }
+    assert_eq!(recorded_params(&rpc, "thread/realtime/start").len(), 2);
+    server.shutdown().await?;
+    proxy.await??;
+    Ok(())
 }
 
 #[tokio::test]
@@ -745,7 +804,7 @@ async fn switching_threads_keeps_the_source_voice_partial_only_on_reattach() {
     assert_eq!(rendered.matches("spoken partial completed").count(), 1);
     insta::assert_snapshot!(
         "voice_partial_completed_after_thread_switch",
-        normalize_voice_snapshot_directory(
+        normalize_voice_snapshot(
             &format!(
                 "Other task:\n{other_ui}\nRestored owner:\n{}\n{rendered}",
                 render_bottom_popup(&app.chat_widget, /*width*/ 80)
@@ -985,7 +1044,7 @@ async fn replay_reconciles_only_matching_voice_captions_one_for_one() {
     assert_eq!(rendered.matches("different caption").count(), 1);
     insta::assert_snapshot!(
         "voice_replay_reconciles_matching_captions",
-        normalize_voice_snapshot_directory(&rendered, &app.config.cwd)
+        normalize_voice_snapshot(&rendered, &app.config.cwd)
     );
 }
 
@@ -1167,7 +1226,7 @@ async fn buffered_voice_items_reconcile_captions_after_thread_switch() {
     assert_eq!(rendered.matches("buffered answer").count(), 1);
     insta::assert_snapshot!(
         "voice_buffered_replay_reconciles_captions",
-        normalize_voice_snapshot_directory(&rendered, &app.config.cwd)
+        normalize_voice_snapshot(&rendered, &app.config.cwd)
     );
 }
 
@@ -1408,7 +1467,7 @@ async fn completed_voice_caption_survives_repeated_thread_replacement() {
         if cycle == 0 {
             insta::assert_snapshot!(
                 "voice_completed_after_thread_switch",
-                normalize_voice_snapshot_directory(&rendered, &app.config.cwd)
+                normalize_voice_snapshot(&rendered, &app.config.cwd)
             );
         }
     }
@@ -1497,6 +1556,7 @@ async fn rejected_realtime_speech_restores_the_delegated_final_answer() -> Resul
     app.configure_test_thread_quiet(thread_id);
     crate::chatwidget::activate_voice_for_thread(&mut app.chat_widget, thread_id);
     while ops.try_recv().is_ok() {}
+    while events.try_recv().is_ok() {}
     send_item(
         &mut app,
         thread_id,
@@ -1544,7 +1604,7 @@ async fn rejected_realtime_speech_restores_the_delegated_final_answer() -> Resul
         AppCommand::RealtimeConversationSpeech { delivery_id, .. } => *delivery_id,
         _ => unreachable!("voice completion queues speech"),
     };
-    while events.try_recv().is_ok() {}
+    // The final answer is visible before delivery. Rejection must not add another copy.
     let mut tui = crate::tui::test_support::make_test_tui()?;
     Box::pin(app.handle_event(&mut tui, &mut app_server, AppEvent::CodexOp(speech))).await?;
     assert_eq!(
@@ -1555,7 +1615,11 @@ async fn rejected_realtime_speech_restores_the_delegated_final_answer() -> Resul
     let mut restored = 0;
     let mut rendered = Vec::new();
     while let Ok(event) = events.try_recv() {
-        if let AppEvent::InsertHistoryCell(cell) = event {
+        if let AppEvent::InsertHistoryCell(cell) = event
+            && !cell
+                .as_any()
+                .is::<crate::history_cell::FinalMessageSeparator>()
+        {
             let lines = cell
                 .display_lines(/*width*/ 80)
                 .into_iter()
@@ -1677,7 +1741,8 @@ async fn switching_threads_retains_undelivered_voice_answer_after_replay_evictio
         }
     }
 
-    let (original_widget, _, mut original_events, _) = make_chatwidget_manual_with_sender().await;
+    let (original_widget, _, mut original_events, mut original_ops) =
+        make_chatwidget_manual_with_sender().await;
     app.bind_thread_view(Some(original));
     app.replace_chat_widget(original_widget);
     // The ordinary bounded event buffer has lost ItemCompleted and TurnCompleted.
@@ -1749,9 +1814,15 @@ async fn switching_threads_retains_undelivered_voice_answer_after_replay_evictio
             .contains_key(&original)
     );
 
-    // Switch before TurnCompleted exists at all. A hidden ItemCompleted must
-    // survive without relying on a later turn event in the bounded buffer.
+    // Keep the replacement widget's receiver alive. Switching before TurnCompleted
+    // should preserve its answer even if the speech RPC has yet to run.
     crate::chatwidget::activate_voice_for_thread(&mut app.chat_widget, original);
+    while let Ok(initial) = original_ops.try_recv() {
+        assert!(!matches!(
+            initial,
+            AppCommand::RealtimeConversationSpeech { .. }
+        ));
+    }
     send_item(
         &mut app,
         original,
@@ -1779,6 +1850,13 @@ async fn switching_threads_retains_undelivered_voice_answer_after_replay_evictio
         ItemEventKind::Completed,
     );
     assert!(ops.try_recv().is_err());
+    let early_speech = original_ops.try_recv()?;
+    assert!(
+        matches!(&early_speech, AppCommand::RealtimeConversationSpeech { text, .. }
+        if text.as_str() == "Hidden final before turn completion."),
+        "unexpected command before switching threads: {early_speech:?}"
+    );
+    assert!(original_ops.try_recv().is_err());
     let (side_widget, _, _, _) = make_chatwidget_manual_with_sender().await;
     app.bind_thread_view(Some(side));
     app.replace_chat_widget(side_widget);
