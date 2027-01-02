@@ -24,6 +24,18 @@ async fn returning_to_another_thread_discards_stale_focus_replay() {
 }
 
 #[cfg(target_os = "macos")]
+#[test]
+fn herdr_background_launch_is_distinct_from_unknown_focus() {
+    use super::super::focus::selected_terminal;
+    let active = br#"{"agent":"t2"}"#;
+    assert_eq!(selected_terminal("t1", active), Some(false));
+    assert_eq!(selected_terminal("t2", active), Some(true));
+    assert_eq!(selected_terminal("t1", br#"{"agent":null}"#), Some(false));
+    assert_eq!(selected_terminal("t1", b"{}"), None);
+    assert_eq!(selected_terminal("t1", b"invalid"), None);
+}
+
+#[cfg(target_os = "macos")]
 #[tokio::test]
 async fn repeated_focus_handoffs_release_the_call_even_before_stop_acknowledgement() {
     use super::super::focus::Mode;

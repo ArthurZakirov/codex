@@ -665,12 +665,21 @@ impl ChatWidget {
         settings.enabled && settings.auto_start
     }
 
-    pub(crate) fn maybe_auto_start_dictation(&mut self) {
+    pub(crate) async fn maybe_auto_start_dictation(&mut self) {
         if !Self::dictation_auto_start_enabled() || self.realtime_conversation_is_running() {
             return;
         }
         #[cfg(target_os = "macos")]
         if self.voice_focus_mode() == focus::Mode::FollowFocus {
+            if focus::herdr_tab_selected().await == Some(false) {
+                self.handle_voice_focus_mode(
+                    &crate::tui::TuiEvent::FocusLost,
+                    false,
+                    focus::Mode::FollowFocus,
+                );
+                self.yield_voice_to_focused_tab();
+                return;
+            }
             self.schedule_voice_focus_start();
             return;
         }
@@ -886,7 +895,7 @@ impl ChatWidget {
     }
 
     #[cfg(target_os = "macos")]
-    pub(crate) fn handle_voice_focus_event(
+    pub(crate) async fn handle_voice_focus_event(
         &mut self,
         event: &crate::tui::TuiEvent,
         allow_auto_start: bool,
@@ -903,7 +912,15 @@ impl ChatWidget {
             || self.realtime_dictation_is_running()
             || dictation_settings().enabled
         {
-            self.handle_voice_focus_mode(event, allow_auto_start, self.voice_focus_mode());
+            let mode = self.voice_focus_mode();
+            self.handle_voice_focus_mode(event, allow_auto_start, mode);
+            if matches!(event, TuiEvent::FocusLost)
+                && mode == focus::Mode::FollowFocus
+                && self.voice_focus_allows_playback
+                && focus::herdr_tab_selected().await == Some(false)
+            {
+                self.yield_voice_to_focused_tab();
+            }
         }
     }
 

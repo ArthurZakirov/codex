@@ -3,6 +3,38 @@ use serde::Deserialize;
 use serde::Serialize;
 use std::path::Path;
 
+// A terminal created in the background may never receive an initial FocusLost.
+// Query Herdr only on startup and blur, never on every frame or audio packet.
+pub(super) async fn herdr_tab_selected() -> Option<bool> {
+    let terminal = std::env::var("HC_TERMINAL_ID").ok()?;
+    if terminal.is_empty() {
+        return None;
+    }
+    let app = dirs::home_dir()?.join(".local/bin/herdr-app");
+    if !app.is_file() {
+        return None;
+    }
+    let mut command = tokio::process::Command::new(app);
+    command.arg("status").kill_on_drop(true);
+    let output = tokio::time::timeout(std::time::Duration::from_millis(400), command.output())
+        .await
+        .ok()?
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    selected_terminal(&terminal, &output.stdout)
+}
+
+pub(super) fn selected_terminal(terminal: &str, status: &[u8]) -> Option<bool> {
+    let status: serde_json::Value = serde_json::from_slice(status).ok()?;
+    match status.get("agent")? {
+        serde_json::Value::String(active) => Some(active == terminal),
+        serde_json::Value::Null => Some(false),
+        _ => None,
+    }
+}
+
 #[derive(Clone, Copy, Default, Deserialize, PartialEq, Serialize, Eq)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum Mode {
