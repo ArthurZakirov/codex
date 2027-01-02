@@ -144,6 +144,56 @@ async fn next_voice_event(
 }
 
 #[tokio::test]
+async fn repeated_dictation_handoffs_send_one_stop_per_attachment() -> Result<()> {
+    let (mut app, _events, _ops) = make_test_app_with_channels().await;
+    let (mut server, rpc, proxy) = start_recording_realtime_speech_app_server(
+        &app.config,
+        RealtimeRequestBehavior::AcceptStart,
+    )
+    .await?;
+    let started = server.start_thread(&app.config).await?;
+    let thread_id = started.session.thread_id;
+    app.bind_thread_view(Some(thread_id));
+    app.chat_widget.handle_thread_session_quiet(started.session);
+    let mut tui = crate::tui::test_support::make_test_tui()?;
+    for attempt_id in 1..=2 {
+        crate::chatwidget::start_voice_attempt_for_test(
+            &mut app.chat_widget,
+            thread_id,
+            attempt_id,
+        );
+        Box::pin(app.handle_event(
+            &mut tui,
+            &mut server,
+            AppEvent::CodexOp(Op::RealtimeConversationStart {
+                thread_id,
+                attempt_id,
+                dictation: true,
+                offer_sdp: String::from("v=0\r\n").into(),
+            }),
+        ))
+        .await?;
+        // The archive worker and UI can both submit a stop for one attachment.
+        for _ in 0..2 {
+            Box::pin(app.handle_event(
+                &mut tui,
+                &mut server,
+                AppEvent::CodexOp(Op::RealtimeConversationStop { thread_id }),
+            ))
+            .await?;
+        }
+        assert_eq!(
+            recorded_params(&rpc, "thread/realtime/stop").len(),
+            attempt_id as usize
+        );
+    }
+    assert_eq!(recorded_params(&rpc, "thread/realtime/start").len(), 2);
+    server.shutdown().await?;
+    proxy.await??;
+    Ok(())
+}
+
+#[tokio::test]
 async fn remote_voice_start_routes_v3_offer_and_effective_preference() -> Result<()> {
     let (mut app, mut events, _ops) = make_test_app_with_channels().await;
     let mut remote = make_test_app().await;

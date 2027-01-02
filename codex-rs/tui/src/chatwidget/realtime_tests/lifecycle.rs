@@ -25,6 +25,42 @@ async fn returning_to_another_thread_discards_stale_focus_replay() {
 
 #[cfg(target_os = "macos")]
 #[tokio::test]
+async fn repeated_focus_handoffs_release_the_call_even_before_stop_acknowledgement() {
+    use super::super::focus::Mode;
+    use crate::tui::TuiEvent;
+
+    let (mut a, _, _, _) = make_chatwidget_manual_with_sender().await;
+    let (mut b, _, _, _) = make_chatwidget_manual_with_sender().await;
+    let first = ThreadId::new();
+    let second = ThreadId::new();
+    let directory = tempfile::tempdir().unwrap();
+    for _ in 0..2 {
+        for (chat, thread) in [(&mut a, first), (&mut b, second)] {
+            chat.thread_id = Some(thread);
+            chat.handle_voice_focus_mode(&TuiEvent::FocusGained, true, Mode::FollowFocus);
+            assert_eq!(chat.voice_focus_start.map(|(id, _)| id), Some(thread));
+            activate_voice_for_thread(chat, thread);
+            chat.realtime_conversation.dictation = true;
+            chat.realtime_conversation.call = Some(codex_realtime_webrtc::VoiceCall::new(
+                directory.path().join("voice.lock"),
+            ));
+            chat.handle_voice_focus_mode(&TuiEvent::FocusLost, true, Mode::FollowFocus);
+            chat.realtime_conversation.phase = RealtimeConversationPhase::Stopping;
+            chat.yield_voice_to_focused_tab();
+            assert!(chat.realtime_conversation.call.is_none());
+            assert!(!chat.voice_focus_allows_playback);
+            chat.realtime_stop_submitted();
+            assert!(!chat.realtime_conversation_is_running());
+            chat.schedule_voice_focus_start();
+            assert!(chat.voice_focus_start.is_none());
+            chat.handle_voice_focus_mode(&TuiEvent::FocusLost, true, Mode::FollowFocus);
+            assert!(!chat.voice_focus_allows_playback);
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
 async fn dictation_focus_modes_release_or_keep_the_owning_session() {
     use super::super::focus::Mode;
     use crate::tui::TuiEvent;

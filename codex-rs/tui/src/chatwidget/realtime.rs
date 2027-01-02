@@ -689,6 +689,13 @@ impl ChatWidget {
     pub(crate) fn toggle_realtime_conversation(&mut self) {
         #[cfg(target_os = "macos")]
         {
+            // F8 during a focus transfer must not cancel the pending request.
+            if !self.realtime_conversation_is_running()
+                && (self.voice_focus_background || self.voice_focus_start.is_some())
+                && self.voice_focus_mode() == focus::Mode::FollowFocus
+            {
+                return;
+            }
             self.voice_focus_start = None;
             self.voice_handoff_request = None;
         }
@@ -763,6 +770,13 @@ impl ChatWidget {
         let lease = if verbatim_speech::enabled() || dictation {
             match audio_lease::acquire() {
                 Ok(lease) => Some(lease),
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::WouldBlock
+                        && self.voice_focus_mode() == focus::Mode::FollowFocus =>
+                {
+                    self.schedule_voice_focus_start();
+                    return;
+                }
                 Err(error) => {
                     self.add_error_message(format!("Unable to start Voice: {error}"));
                     return;
@@ -863,7 +877,9 @@ impl ChatWidget {
 
     #[cfg(target_os = "macos")]
     fn schedule_voice_focus_start(&mut self) {
-        if let Some(thread_id) = self.thread_id() {
+        if !self.voice_focus_background
+            && let Some(thread_id) = self.thread_id()
+        {
             self.voice_focus_start = Some((thread_id, Instant::now() + Duration::from_secs(5)));
             self.frame_requester.schedule_frame();
         }
@@ -905,11 +921,13 @@ impl ChatWidget {
                 self.voice_focus_start = None;
                 self.voice_handoff_request = None;
                 self.voice_focus_background = mode == focus::Mode::FollowFocus;
-                self.voice_focus_allows_playback = mode != focus::Mode::StopOnBlur;
-                if self.voice_focus_background
-                    && (self.realtime_conversation_is_running()
-                        || self.realtime_verbatim_speech_active())
-                {
+                // Preserve an existing session in other apps, but never let an
+                // idle background tab claim audio for a new reply.
+                let owns_audio = self.realtime_conversation_is_running()
+                    || self.realtime_verbatim_speech_active();
+                self.voice_focus_allows_playback =
+                    mode == focus::Mode::Manual || (self.voice_focus_background && owns_audio);
+                if self.voice_focus_background && owns_audio {
                     self.frame_requester.schedule_frame();
                 }
                 if !self.voice_focus_allows_playback {
@@ -931,8 +949,7 @@ impl ChatWidget {
                     if mode == focus::Mode::FollowFocus {
                         if matches!(audio_lease::request_handoff(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock)
                         {
-                            self.voice_focus_allows_playback = false;
-                            self.stop_realtime_conversation();
+                            self.yield_voice_to_focused_tab();
                         } else {
                             self.frame_requester
                                 .schedule_frame_in(Duration::from_millis(100));
@@ -998,6 +1015,18 @@ impl ChatWidget {
             }
             _ => {}
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn yield_voice_to_focused_tab(&mut self) {
+        self.voice_focus_allows_playback = false;
+        // Never wait for a backend close to release the logical call.
+        // Native audio stays leased until the host exits.
+        self.realtime_conversation.call.take();
+        if self.realtime_conversation_is_running() {
+            self.realtime_conversation.taken_over = true;
+        }
+        self.stop_realtime_conversation();
     }
 
     pub(crate) fn realtime_stop_submitted(&mut self) {
