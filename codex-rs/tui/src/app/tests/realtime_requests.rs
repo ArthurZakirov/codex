@@ -156,6 +156,7 @@ async fn repeated_dictation_handoffs_send_one_stop_per_attachment() -> Result<()
     app.bind_thread_view(Some(thread_id));
     app.chat_widget.handle_thread_session_quiet(started.session);
     let mut tui = crate::tui::test_support::make_test_tui()?;
+
     for attempt_id in 1..=2 {
         crate::chatwidget::start_voice_attempt_for_test(
             &mut app.chat_widget,

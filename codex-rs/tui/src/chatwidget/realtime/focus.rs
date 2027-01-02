@@ -28,6 +28,7 @@ pub(super) async fn herdr_tab_selected() -> Option<bool> {
 
 pub(super) fn selected_terminal(terminal: &str, status: &[u8]) -> Option<bool> {
     let status: serde_json::Value = serde_json::from_slice(status).ok()?;
+
     match status.get("agent")? {
         serde_json::Value::String(active) => Some(active == terminal),
         serde_json::Value::Null => Some(false),

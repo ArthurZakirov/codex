@@ -46,6 +46,7 @@ async fn repeated_focus_handoffs_release_the_call_even_before_stop_acknowledgeme
     let first = ThreadId::new();
     let second = ThreadId::new();
     let directory = tempfile::tempdir().unwrap();
+
     for _ in 0..2 {
         for (chat, thread) in [(&mut a, first), (&mut b, second)] {
             chat.thread_id = Some(thread);
