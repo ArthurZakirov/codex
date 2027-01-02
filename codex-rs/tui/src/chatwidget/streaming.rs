@@ -176,6 +176,13 @@ impl ChatWidget {
             if let Some(source) = source {
                 let inline_visualization_context = self.visualizations().for_message(&source, &[]);
                 self.note_stream_consolidation_queued();
+                // A delegated final can still be revised at turn completion.
+                // Retain its identity so the existing correction event replaces the row.
+                let interrupted_item = if completed_message.is_some() {
+                    self.pending_realtime_answer_key()
+                } else {
+                    interrupted_item
+                };
                 self.app_event_tx.send(AppEvent::ConsolidateAgentMessage {
                     emitted_cells: controller.emitted_cells(),
                     phase,

@@ -2326,13 +2326,23 @@ fn spoken_replay_highlights_the_newest_matching_reply() {
         })
         .collect();
     assert_eq!(message_rows.len(), 2);
-    let highlighted_rows: Vec<_> = (plain.area.top()..plain.area.bottom())
-        .filter(|&y| {
-            (plain.area.left()..plain.area.right())
-                .any(|x| highlighted[(x, y)].bg != plain[(x, y)].bg)
+    // The underline is present even when the terminal supplies no background color.
+    let highlighted_words: Vec<_> = (plain.area.top()..plain.area.bottom())
+        .filter_map(|y| {
+            let word: String = (plain.area.left()..plain.area.right())
+                .filter(|&x| {
+                    highlighted[(x, y)].modifier.contains(Modifier::UNDERLINED)
+                        && !plain[(x, y)].modifier.contains(Modifier::UNDERLINED)
+                })
+                .map(|x| highlighted[(x, y)].symbol())
+                .collect();
+            (!word.is_empty()).then_some((y, word))
         })
         .collect();
-    assert_eq!(highlighted_rows, vec![message_rows[1]]);
+    assert_eq!(
+        highlighted_words,
+        vec![(message_rows[1], "Hello".to_owned())]
+    );
 }
 
 #[test]

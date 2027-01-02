@@ -183,8 +183,28 @@ async fn delayed_voice_transcript_preserves_unspoken_text_fallback() {
             complete_item(&mut chat, thread_id, turn_id, answer.clone());
         }
         chat.on_realtime_transcript_done("user".into(), "question".into());
+        if completed_before_transcript {
+            // An RPC queued at item completion must be stale by dispatch time.
+            let AppCommand::RealtimeConversationSpeech {
+                attempt_id,
+                input_generation,
+                delivery_id,
+                text,
+                ..
+            } = ops.try_recv().unwrap()
+            else {
+                panic!("expected immediate speech");
+            };
+            assert_eq!(text.as_str(), "Current answer");
+            assert!(!chat.is_current_realtime_attempt(thread_id, attempt_id, input_generation));
+            chat.restore_undelivered_realtime_speech(delivery_id);
+            assert!(!chat.has_pending_realtime_speech(delivery_id));
+        }
         commit_realtime_history_events(&mut chat, &mut events);
-        while events.try_recv().is_ok() {}
+        assert_eq!(
+            history_text(&mut events).matches("Current answer").count(),
+            usize::from(completed_before_transcript)
+        );
         if !completed_before_transcript {
             complete_item(&mut chat, thread_id, turn_id, answer.clone());
         }
@@ -393,6 +413,7 @@ async fn delegated_analysis_never_enters_history_on_completion_overflow_or_stop(
         private_items.to_vec(),
         TurnStatus::Completed,
     );
+    assert!(ops.try_recv().is_err(), "no private speech may be queued");
     for index in 0..=super::super::MAX_PENDING_SPEECH_DELIVERIES {
         let turn_id = format!("answer-turn-{index}");
         start_item(
@@ -408,6 +429,9 @@ async fn delegated_analysis_never_enters_history_on_completion_overflow_or_stop(
         );
         start_item(&mut chat, thread_id, &turn_id, answer.clone());
         complete_item(&mut chat, thread_id, &turn_id, answer);
+        assert!(matches!(ops.try_recv(),
+            Ok(AppCommand::RealtimeConversationSpeech { text, .. })
+                if text.as_str() == format!("Public answer {index}")));
     }
     chat.stop_realtime_conversation();
     chat.reset_realtime_conversation();
@@ -697,6 +721,20 @@ async fn final_item_that_grows_after_completion_is_not_queued_without_recovery()
     let short = agent_item("expanded-answer", "short", Some(MessagePhase::FinalAnswer));
     start_item(&mut chat, thread_id, turn_id, short.clone());
     complete_item(&mut chat, thread_id, turn_id, short);
+    let AppCommand::RealtimeConversationSpeech {
+        delivery_id, text, ..
+    } = ops.try_recv().unwrap()
+    else {
+        panic!("expected the original speech command");
+    };
+    assert_eq!(text.as_str(), "short");
+    assert!(chat.has_pending_realtime_speech(delivery_id));
+    let expected_key = (turn_id.to_string(), "expanded-answer".to_string());
+    assert!(
+        std::iter::from_fn(|| events.try_recv().ok()).any(|event| matches!(event,
+        AppEvent::ConsolidateAgentMessage { interrupted_item: Some(key), source, .. }
+            if key == expected_key && source == "short"))
+    );
     let expanded_text = "word ".repeat(super::super::MAX_PENDING_SPEECH_ITEM_BYTES / 5);
     let expanded = agent_item(
         "expanded-answer",
@@ -712,17 +750,24 @@ async fn final_item_that_grows_after_completion_is_not_queued_without_recovery()
     );
 
     assert!(chat.realtime_conversation.pending_speech.is_empty());
+    assert!(!chat.has_pending_realtime_speech(delivery_id));
     assert!(ops.try_recv().is_err());
-    let recovered = std::iter::from_fn(|| events.try_recv().ok())
-        .filter_map(|event| match event {
-            AppEvent::InsertHistoryCell(cell) => Some(cell.raw_lines()),
-            _ => None,
-        })
-        .flatten()
-        .map(|line| line.to_string())
-        .filter(|text| text == "short" || text.starts_with("word "))
-        .collect::<Vec<_>>();
-    assert_eq!(recovered, vec![expanded_text.trim_end().to_string()]);
+    let mut corrections = 0;
+    while let Ok(event) = events.try_recv() {
+        match event {
+            AppEvent::CorrectFlushedAgentMessage { item, cell, .. } => {
+                assert_eq!(item, expected_key);
+                assert_eq!(cell.markdown_source().trim_end(), expanded_text.trim_end());
+                corrections += 1;
+            }
+            AppEvent::InsertHistoryCell(cell) => assert!(cell.raw_lines().iter().all(|line| {
+                let text = line.to_string();
+                text != "short" && !text.starts_with("word ")
+            })),
+            _ => {}
+        }
+    }
+    assert_eq!(corrections, 1);
 }
 
 #[tokio::test]
@@ -739,6 +784,10 @@ async fn interrupted_voice_delegation_never_speaks_a_completed_item() {
     let answer = agent_item("answer", "Never say this", Some(MessagePhase::FinalAnswer));
     start_item(&mut chat, thread_id, turn_id, answer.clone());
     complete_item(&mut chat, thread_id, turn_id, answer.clone());
+    let AppCommand::RealtimeConversationSpeech { delivery_id, .. } = ops.try_recv().unwrap() else {
+        panic!("expected immediate speech before the interruption");
+    };
+    assert!(chat.has_pending_realtime_speech(delivery_id));
     finish_turn(
         &mut chat,
         thread_id,
@@ -747,6 +796,7 @@ async fn interrupted_voice_delegation_never_speaks_a_completed_item() {
         TurnStatus::Interrupted,
     );
 
+    assert!(!chat.has_pending_realtime_speech(delivery_id));
     assert!(ops.try_recv().is_err());
 }
 

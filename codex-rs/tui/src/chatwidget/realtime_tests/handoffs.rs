@@ -71,6 +71,10 @@ async fn delegated_voice_work_speaks_only_the_completed_final_answer_once() {
     let first_final = agent_item("first-final", "Earlier guess", /*phase*/ None);
     start_item(&mut chat, thread_id, turn_id, first_final.clone());
     complete_item(&mut chat, thread_id, turn_id, first_final);
+    assert!(
+        ops.try_recv().is_err(),
+        "an unmarked guess is not a final answer"
+    );
     let final_answer = agent_item(
         "last-final",
         "  [FINAL] **Lucali** in Brooklyn",
@@ -423,12 +427,21 @@ async fn newer_voice_delegation_on_the_same_turn_supersedes_earlier_speech() {
             if text.as_str() == "answer to the earlier question"
     ));
 
+    let generation = chat.realtime_conversation.input_generation;
+    start_item(
+        &mut chat,
+        thread_id,
+        turn_id,
+        user_item("<realtime_delegation><input>first question</input></realtime_delegation>"),
+    );
+    assert_eq!(chat.realtime_conversation.input_generation, generation);
     start_item(
         &mut chat,
         thread_id,
         turn_id,
         user_item("<realtime_delegation><input>newer question</input></realtime_delegation>"),
     );
+    assert_ne!(chat.realtime_conversation.input_generation, generation);
     let latest_answer = agent_item(
         "latest-answer",
         "answer to the newer question",

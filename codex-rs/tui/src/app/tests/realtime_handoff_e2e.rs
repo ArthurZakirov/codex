@@ -185,13 +185,18 @@ async fn delegated_core_events_keep_private_output_hidden_and_deliver_final_spee
 
     let mut rendered = Vec::new();
     let speech = timeout(Duration::from_secs(15), async {
+        // Item completion can queue speech before the delegation turn ends.
+        // Observe both so its late completion cannot satisfy the typed turn below.
+        let mut speech = None;
+        let mut completed = false;
         loop {
             tokio::select! {
                 event = app_server.next_event() => {
-                    app.handle_backend_event(
-                        &app_server,
-                        event.expect("embedded app-server should stay connected"),
-                    ).await;
+                    let event = event.expect("embedded app-server should stay connected");
+                    completed |= matches!(&event.event, AppServerEvent::ServerNotification(notification)
+                        if matches!(notification.as_ref(), ServerNotification::TurnCompleted(done)
+                            if done.thread_id == thread_id.to_string()));
+                    app.handle_backend_event(&app_server, event).await;
                     app.drain_active_thread_events(&mut tui).await?;
                 }
                 event = app_events.recv() => {
@@ -204,10 +209,14 @@ async fn delegated_core_events_keep_private_output_hidden_and_deliver_final_spee
                 op = ops.recv(), if !ops.is_closed() => {
                     let op = op.expect("TUI command stream should stay open");
                     if matches!(op, Op::RealtimeConversationSpeech { .. }) {
-                        break Ok::<_, color_eyre::Report>(op);
+                        assert!(speech.replace(op).is_none(), "speech was queued twice");
+                    } else {
+                        app.handle_event(&mut tui, &mut app_server, AppEvent::CodexOp(op)).await?;
                     }
-                    app.handle_event(&mut tui, &mut app_server, AppEvent::CodexOp(op)).await?;
                 }
+            }
+            if completed && let Some(speech) = speech.take() {
+                break Ok::<_, color_eyre::Report>(speech);
             }
         }
     })
@@ -299,7 +308,8 @@ async fn delegated_core_events_keep_private_output_hidden_and_deliver_final_spee
                 event = app_server.next_event() => {
                     let event = event.expect("embedded app-server should stay connected");
                     let completed = matches!(&event.event, AppServerEvent::ServerNotification(notification)
-                        if matches!(notification.as_ref(), ServerNotification::TurnCompleted(_)));
+                        if matches!(notification.as_ref(), ServerNotification::TurnCompleted(done)
+                            if done.thread_id == thread_id.to_string()));
                     app.handle_backend_event(&app_server, event).await;
                     app.drain_active_thread_events(&mut tui).await?;
                     if completed {

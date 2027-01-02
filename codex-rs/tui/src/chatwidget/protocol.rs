@@ -599,11 +599,13 @@ impl ChatWidget {
                     self.is_realtime_delegated_reasoning_turn(&notification.turn.id),
                 );
                 if let Some((item, _)) = last_agent_message
-                    && needs_agent_message(
-                        self.transcript.last_completed_agent_message.as_ref(),
-                        &notification.turn.id,
-                        item,
-                    )
+                    && ((replay_kind.is_none()
+                        && self.reconcile_realtime_final(&notification.turn.id, item))
+                        || needs_agent_message(
+                            self.transcript.last_completed_agent_message.as_ref(),
+                            &notification.turn.id,
+                            item,
+                        ))
                 {
                     self.handle_thread_item(
                         item.clone(),
@@ -697,6 +699,12 @@ impl ChatWidget {
             self.request_redraw();
         }
         if replay_kind.is_none() {
+            if matches!(
+                notification.turn.status,
+                TurnStatus::Interrupted | TurnStatus::Failed
+            ) {
+                self.discard_realtime_speech_for_turn(&notification.turn.id);
+            }
             self.finish_realtime_turn(&notification.turn.id);
         }
         self.turn_lifecycle.completing_turn_id = previous_completion;
@@ -711,10 +719,13 @@ impl ChatWidget {
         self.restore_realtime_transcripts_before_turn(&notification.turn_id);
         match notification.item.payload {
             ThreadItemPayload::UserMessage {
-                content, client_id, ..
+                id,
+                content,
+                client_id,
+                ..
             } if replay_kind.is_none() => {
                 self.hold_cloud_steer_retry(&notification.turn_id, client_id.as_deref());
-                self.note_realtime_user_item_started(&notification.turn_id, &content);
+                self.note_realtime_user_item_started(&notification.turn_id, &id, &content);
             }
             ThreadItemPayload::UserMessage { content, .. }
                 if realtime::realtime_delegation_input(&content).is_some() =>
